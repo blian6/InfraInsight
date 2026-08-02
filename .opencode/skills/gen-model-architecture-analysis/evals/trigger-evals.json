@@ -1,0 +1,22 @@
+[
+  { "query": "帮我分析一下这个扩散视频模型仓库的架构，出一份带架构图和规格表的推理分析总结报告。", "should_trigger": true },
+  { "query": "分析 Wan-Video/Wan2.2 的模型结构，产出架构分析报告，图上要标注张量 shape，文件叫 Wan2.2_Architecture_Report.html。", "should_trigger": true },
+  { "query": "这是 LTX-2 的视频生成代码，帮我梳理数据流：从文本编码、VAE、DiT 主干到解码，画出 name:shape 标注的图，并给出各模块规格。", "should_trigger": true },
+  { "query": "解析下这个生成模型仓库（HunyuanVideo）的推理架构，重点讲 DiT 主干和推理优化，生成 {模型名}_Architecture_Report.html。", "should_trigger": true },
+  { "query": "model architecture breakdown with shape annotations and per-module spec tables for this diffusion repo, output as an HTML report.", "should_trigger": true },
+  { "query": "这个文生图/文生视频模型的整体架构和数据流怎么走？帮我写成带规格表和架构图的分析文档。", "should_trigger": true },
+  { "query": "写一份语音驱动视频模型（S2V）的推理分析总结：编码器、主干、解码器、推理优化，附每张图的规格表。", "should_trigger": true },
+  { "query": "D:\\research\\Wan2.2 这个仓库，帮我做架构分析报告，含 0-5 章节、目录、统一命名规格，输出 Wan2.2_Architecture_Report.html。", "should_trigger": true },
+  { "query": "针对这个 diffusion DiT 模型，分析其 DiT block 的算子融合、计算量/计算强度、多卡并行通信量，并整理成报告。", "should_trigger": true },
+  { "query": "我需要一份中文的模型架构分析总结，标题要写明规格和核心变化点，正文先讲 DiT 主干再讲编码器和解码器。", "should_trigger": true },
+  { "query": "帮我看一下这个 Python 文件里的函数是怎么实现的，逻辑是什么。", "should_trigger": false },
+  { "query": "这个仓库的代码风格怎么样？有什么可以重构的地方吗？", "should_trigger": false },
+  { "query": "给这段训练代码加个断点，帮我调试一下 OOM 问题。", "should_trigger": false },
+  { "query": "这个普通 Web 服务的 API 是怎么设计的，画个接口图。", "should_trigger": false },
+  { "query": "解释一下 models.py 里 self.forward 单次调用做了什么，只需要一句话。", "should_trigger": false },
+  { "query": "帮我 review 这个 pull request 的代码质量。", "should_trigger": false },
+  { "query": "这个非生成式的 NLP 工具库怎么用？", "should_trigger": false },
+  { "query": "写一个快速排序的 Python 实现。", "should_trigger": false },
+  { "query": "D:\\research\\InfraInsight 仓库里有哪些文件？", "should_trigger": false },
+  { "query": "这个数据库表结构要怎么设计索引？", "should_trigger": false }
+]

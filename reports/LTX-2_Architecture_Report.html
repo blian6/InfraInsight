@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LTX-2 架构分析报告｜不对称双流音视频 DiT 19B/22B · video dim 4096/32头 · audio dim 2048/32头 · 48层 · 视频VAE 8×32×32 · 音频VAE 4× · 121f@24fps</title>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', flowchart: { useMaxWidth: true } });
+</script>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; line-height: 1.75; margin: 0 auto; max-width: 1120px; padding: 24px; color: #1f2937; background: #fff; }
+  h1 { border-bottom: 3px solid #1668dc; padding-bottom: 8px; }
+  h2 { border-bottom: 1px solid #d1d5db; padding-bottom: 6px; margin-top: 2.2em; }
+  h3 { color: #1668dc; margin-top: 1.6em; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.92em; }
+  th, td { border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #eef3fc; }
+  .diag-cap { font-size: 0.85em; color: #6b7280; text-align: center; margin: 8px 0 8px; }
+  .mermaid { text-align: center; }
+  code { background: #f3f4f6; padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
+  .ref-list li { margin-bottom: 6px; }
+  sup a { text-decoration: none; color: #1668dc; font-weight: 600; }
+  .note { font-size: 0.9em; color: #4b5563; background: #f9fafb; border-left: 3px solid #c5cbd2; padding: 8px 12px; margin: 12px 0; }
+  .subtitle { font-size: 0.95em; color: #4b5563; margin-top: -8px; }
+  .toc { list-style: none; padding-left: 0; }
+  .toc li { margin-bottom: 4px; }
+  .toc a { color: #1668dc; text-decoration: none; }
+  .spec-table { margin-bottom: 24px; }
+  .offline-hint { font-size: 0.85em; color: #9aa0a6; }
+</style>
+</head>
+<body>
+
+<h1>LTX-2 架构分析报告</h1>
+<p class="subtitle">不对称双流音视频 DiT · 19B（14B 视频流 + 5B 音频流）· LTX-2.3 权重 22B · video dim 4096 / 32 头 / head_dim 128 · audio dim 2048 / 32 头 / head_dim 64 · 48 层 · 视频 VAE 8×32×32（128 通道）· 音频 VAE 4×（≈1/25s 每 token）· 121f @ 24fps 两阶段 · 核心变化：音视频联合建模 / Gemma3 深层文本条件 / modality-CFG</p>
+<p class="offline-hint">提示：架构图由 Mermaid（CDN）渲染，离线打开时图不显示，正文与表格仍可读。</p>
+
+<h2 id="toc-title">目录</h2>
+<ul class="toc">
+<li><a href="#sec0">0. 模型介绍</a></li>
+<li><a href="#sec1">1. 整体架构</a></li>
+<li><a href="#sec2">2. 关键模块</a></li>
+<li><a href="#sec3">3. 推理优化</a></li>
+<li><a href="#sec4">4. 性能与加速数据</a></li>
+<li><a href="#sec5">5. 参考文献</a></li>
+</ul>
+
+<h2 id="sec0">0. 模型介绍</h2>
+<p>LTX-2 是 Lightricks 于 2026 年 1 月开源的音视频联合生成基础模型，是首个 DiT 架构的音视频一体化开源模型<sup><a href="#ref1">[1]</a></sup>。核心为不对称双流扩散 Transformer：14B 视频流 + 5B 音频流共享 48 层深度，经双向音视频交叉注意力（1D 时间 RoPE）与跨模态 AdaLN 耦合，联合建模文生视频与文生音频，支持语音、foley、环境声同步生成，单次最长约 20 秒带立体声音轨<sup><a href="#ref1">[1]</a></sup>。相对前作 LTX-Video<sup><a href="#ref14">[14]</a></sup>：1）新增并行窄音频流与独立因果音频 VAE + 立体声 HiFi-GAN vocoder；2）文本编码升级为 Gemma 3-12B + 多层特征提取 + thinking-token 双向连接器；3）引入 modality-CFG 双引导；4）多尺度两阶段推理（0.5MP 基础生成 + 潜空间 2× 上采样 + 分块细化）。论文报告 H100 上 19B 音视频 121 帧 720p 推理 1.22s/步，比 Wan 2.2-14B 快约 18×<sup><a href="#ref1">[1]</a></sup>。</p>
+
+<h3>0.1 输入规格与序列长度</h3>
+<table>
+<thead>
+<tr><th>输入</th><th>name: [dims] (values)</th><th>序列长度</th></tr>
+</thead>
+<tbody>
+<tr><td>视频潜变量（Stage1 / Stage2）</td><td>z_v: [B,C,F',H',W'] (1,128,16,16,24) / (1,128,16,32,48)</td><td>L = F'·H'·W' = 6144 / 24576</td></tr>
+<tr><td>音频潜变量</td><td>z_a: [B,C_a,T_a,F_a] (1,8,126,16)</td><td>L_a = T_a = 126（时长 121/24≈5.04s × 25 token/s）</td></tr>
+<tr><td>视频文本条件</td><td>context: [B,T,C] (1,1024,4096)</td><td>T = 1024（Gemma 补零至 1024）</td></tr>
+<tr><td>音频文本条件</td><td>context_a: [B,T,C_a] (1,1024,2048)</td><td>T = 1024</td></tr>
+<tr><td>主干视频 token（Stage2）</td><td>x: [B,L,C] (1,24576,4096)</td><td>L = 16×32×48 = 24576</td></tr>
+<tr><td>主干音频 token</td><td>xa: [B,L_a,C_a] (1,126,2048)</td><td>L_a = 126</td></tr>
+</tbody>
+</table>
+
+<h2 id="sec1">1. 整体架构</h2>
+<p>LTX-2 是隐空间整流流（Rectified-flow velocity 参数化）模型：视频/音频像素分别经模态专属 VAE 压缩为潜 token（视频 8×32×32 压缩、128 通道；音频 4× 时间压缩、每 token ≈1/25s、128 维特征），文本经 Gemma 3 深层编码后作为条件，主干对高斯噪声做 Euler 去噪（velocity 预测），最后分别经视频 VAE 解码与「音频 VAE → vocoder」重建像素与 24kHz 波形<sup><a href="#ref1">[1]</a></sup>。推理整体流程见下图。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    ZV1["z_v"] -->|"z_v: [B,C,F',H',W'] (1,128,16,16,24)"| S1["LTXTransformer ×48"]
+    ZA1["z_a"] -->|"z_a: [B,C_a,T_a,F_a] (1,8,126,16)"| S1
+    S1 -->|"z_v: [B,C,F',H',W'] (1,128,16,16,24)"| UP["LatentUpsampler"]
+    S1 -.->|"z_a: [B,C_a,T_a,F_a] (1,8,126,16)"| S2["LTXTransformer ×48"]
+    UP -->|"z_v: [B,C,F',H',W'] (1,128,16,32,48)"| S2
+    S2 -->|"epsilon_v: [B,C,F',H',W'] (1,128,16,32,48)"| VD["VideoDecoder"]
+    VD -->|"video: [B,C,F,H,W] (1,3,121,1536,1024)"| VO["video"]
+    S2 -->|"epsilon_a: [B,C_a,T_a,F_a] (1,8,126,16)"| AD["AudioDecoder"]
+    AD -->|"mel: [B,2,T_m,F_m] (1,2,501,64)"| VOC["Vocoder"]
+    VOC -->|"audio: [B,2,N] (1,2,120240)"| AO["audio"]
+
+    subgraph TEXT["TextConditioning"]
+        G["Gemma3"] --> FE["FeatureExtractorV2"]
+        FE --> VE["video_aggregate_embed"]
+        FE --> AE["audio_aggregate_embed"]
+        VE --> VC["Embeddings1DConnector"]
+        AE --> AC["Embeddings1DConnector"]
+        VC -->|"context: [B,T,C] (1,1024,4096)"| CV["context"]
+        AC -->|"context_a: [B,T,C_a] (1,1024,2048)"| CA["context_a"]
+    end
+    CV -.->|"context: [B,T,C] (1,1024,4096)"| S1
+    CA -.->|"context_a: [B,T,C_a] (1,1024,2048)"| S1
+    CV -.->|"context: [B,T,C] (1,1024,4096)"| S2
+    CA -.->|"context_a: [B,T,C_a] (1,1024,2048)"| S2
+
+    class S1,S2 core;
+    class G,FE,VE,AE,VC,AC,UP,VD,AD,VOC key;
+    class ZV1,ZA1,VO,AO,CV,CA aux;
+</div>
+<div class="diag-cap">图 1：LTX-2 两阶段推理整体流程（shape 标注；dtype 见规格表）。Stage1 生成 768×512 base，LatentUpsampler 2× 后 Stage2 细化到 1536×1024。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>LTXTransformer ×48</td><td>(layers) 48, (dim) 4096, (heads) 32, (head_dim) 128, (ffn) 16384</td><td>BasicAVTransformerBlock 双流（图 3 展开）</td></tr>
+<tr><td>LatentUpsampler</td><td>(in) 128, (mid) 512, (blocks) 4, (scale) 2.0</td><td>潜空间空间 2× 上采样（图 2.10）</td></tr>
+<tr><td>VideoDecoder</td><td>(in) 128, (out) 3, (up) 3× compress_all</td><td>时间 tiled 解码（图 8）</td></tr>
+<tr><td>AudioDecoder / Vocoder</td><td>(z) 8, (mel) 64; (rates) [6,5,2,2,2], (out) 24kHz</td><td>→ mel → 波形（图 9）</td></tr>
+<tr><td>Gemma3 / FeatureExtractorV2 / Embeddings1DConnector</td><td>(gemma_dim) 3584, (proj) 4096/2048, (conn_heads) 30</td><td>文本条件（图 6 展开）</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>z_v / epsilon_v / x / vx</td><td>[1,128,16,32,48] / [1,24576,4096] / [1,24576,128]</td><td>bf16</td></tr>
+<tr><td>z_a / xa</td><td>[1,8,126,16] / [1,126,2048]</td><td>bf16</td></tr>
+<tr><td>context / context_a</td><td>[1,1024,4096] / [1,1024,2048]</td><td>bf16</td></tr>
+<tr><td>video / mel / audio</td><td>[1,3,121,1536,1024] / [1,2,501,64] / [1,2,120240]</td><td>fp32（解码输出）</td></tr>
+</table>
+
+<h3 id="sec1-1">1.1 统一命名规格</h3>
+<table>
+<thead>
+<tr><th>符号</th><th>含义</th><th>示例值</th></tr>
+</thead>
+<tbody>
+<tr><td>B</td><td>batch</td><td>1</td></tr>
+<tr><td>T</td><td>文本 token 数</td><td>1024</td></tr>
+<tr><td>C / C_a</td><td>视频 / 音频隐藏维</td><td>4096 / 2048</td></tr>
+<tr><td>L / L_a</td><td>视频 / 音频 token 序列长度</td><td>24576 / 126</td></tr>
+<tr><td>N</td><td>注意力头数</td><td>32</td></tr>
+<tr><td>S</td><td>注意力序列长度（随 Q/KV 变化）</td><td>24576 / 126 / 1024</td></tr>
+<tr><td>D / D_a</td><td>head_dim（视频 / 音频）</td><td>128 / 64</td></tr>
+<tr><td>F,H,W / F',H',W'</td><td>像素 / 潜帧、高、宽</td><td>121,1536,1024 / 16,32,48</td></tr>
+<tr><td>T_a, F_a</td><td>音频潜帧 / 潜 mel bin</td><td>126 / 16</td></tr>
+<tr><td>T_m, F_m</td><td>mel 帧 / mel bin</td><td>501 / 64</td></tr>
+<tr><td>C_g, L_g</td><td>Gemma 隐藏维 / 层数</td><td>3584 / 48</td></tr>
+</tbody>
+</table>
+<p>边标注约定：`name: [symbolic-dims] (concrete-values)`（如 <code>x: [B,L,C] (1,24576,4096)</code>）；边与节点不标 dtype（dtype 见各图后规格表）。§0、§1、§2 使用完全相同的张量名与 shape。</p>
+
+<h3>1.2 全局规格</h3>
+<table>
+<thead>
+<tr><th style="width:24%">项目</th><th>LTX-2 / LTX-2.3（官方仓库）</th></tr>
+</thead>
+<tbody>
+<tr><td>参数规模</td><td>论文 LTX-2 ≈ 19B（14B 视频流 + 5B 音频流，共享 48 层）<sup><a href="#ref1">[1]</a></sup>；LTX-2.3 官方权重为 22B（<code>ltx-2.3-22b-*</code>）</td></tr>
+<tr><td>生成范式</td><td>Rectified-flow（velocity 参数化，X0Model 转 denoised），Euler 一阶；LTX2Scheduler 按 token 数 shift 的 sigma 调度，终端 stretch 0.1</td></tr>
+<tr><td>主干结构</td><td>不对称双流 48 层：video dim 4096（32 头 × 128）、audio dim 2048（32 头 × 64）、FFN 4×（GELU-approx）；每块四步：自注意力 → 文本 CA → A↔V 交叉注意力 → FFN</td></tr>
+<tr><td>Patchify</td><td>视频：patch 1×1×1（每个 latent 单元 1 token），Linear 128→4096；音频：每时间帧 1 token，Linear 128→2048（均为线性投影，非 3D Conv）</td></tr>
+<tr><td>位置编码</td><td>video 3D split-RoPE（t,h,w，max_pos=[20,2048,2048]，theta=10000）；audio 1D RoPE（[20]）；A↔V CA 用 1D 时间 RoPE（max=20），仅同步不对齐空间</td></tr>
+<tr><td>文本编码</td><td>Gemma 3-12B（冻结，QAT q4_0 加载）+ 多层特征提取（全层 hidden，learnable W）+ 双 1D 双向连接器（learnable registers / thinking tokens）；video ctx [1,1024,4096]、audio ctx [1,1024,2048]</td></tr>
+<tr><td>视频 VAE</td><td>因果 3D VAE，z=128 通道，压缩 8×32×32（F' = (F−1)/8 + 1）；patchify 4×4 初始 + compress_space_res / compress_time_res / 2× compress_all_res</td></tr>
+<tr><td>音频 VAE</td><td>因果 2D VAE，z=8 通道、latent mel 16 bin；4× 时间压缩；16k 波形 → mel（hop 160）→ latent，每 token ≈1/25s、128 维特征；立体声通道 concat 编码</td></tr>
+<tr><td>Vocoder</td><td>HiFi-GAN V1 改进：立体声双通道、生成器通道加倍，16k mel → 24k 波形；LTX-2.3 为 BigVGAN v2（AMPBlock1 + SnakeBeta）+ BWE 上采样（VocoderWithBWE）</td></tr>
+<tr><td>分辨率 / 帧</td><td>多尺度两阶段：base ≈0.5MP → 潜空间 2× 上采样 → 全高清；长时 20s；分辨率高宽须 64 整除（两阶段）</td></tr>
+<tr><td>采样步数</td><td>dev：40 步（LTX-2.0）/ 30 步（LTX-2.3）；distilled：Stage1 8 步 + Stage2 3–4 步；HQ：15 步 + res_2s 二阶采样</td></tr>
+<tr><td>CFG</td><td>modality-CFG：text 引导 st + 跨模态引导 sm + STG + rescale；默认 video st=3.0 / sm=3.0，audio st=7.0 / sm=3.0，STG 作用于第 29（2.3 为 28）层</td></tr>
+<tr><td>精度</td><td>主干 bf16 主计算；fp32 关键路径（噪声/时间嵌入、Euler 步、denoise 统计、VAE 统计与 I/O、vocoder 全程）；可选 fp8-cast / fp8-scaled-mm / blockwise FP6/FP8 量化</td></tr>
+</tbody>
+</table>
+
+<h3>1.3 Shape 核算（两阶段 distilled：121 帧 @ 24fps，batch=1）</h3>
+<table>
+<thead>
+<tr><th>阶段</th><th>name: [dims] (values)</th><th>dtype</th><th>说明</th></tr>
+</thead>
+<tbody>
+<tr><td>Stage1 视频 latent</td><td>z_v: [B,C,F',H',W'] (1,128,16,16,24)</td><td>bf16</td><td>F'=(121−1)/8+1=16，H'=512/32=16，W'=768/32=24</td></tr>
+<tr><td>Stage1 视频 patchify</td><td>x_v: [B,L,C] (1,6144,128)</td><td>bf16</td><td>patch 1×1×1：L = 16×16×24 = 6144</td></tr>
+<tr><td>Stage1 视频投影后</td><td>x: [B,L,C] (1,6144,4096)</td><td>bf16</td><td>patchify_proj Linear 128→4096</td></tr>
+<tr><td>Stage2 视频 latent</td><td>z_v: [B,C,F',H',W'] (1,128,16,32,48)</td><td>bf16</td><td>H'=1024/32=32，W'=1536/32=48</td></tr>
+<tr><td>Stage2 视频 token 序列</td><td>x: [B,L,C] (1,24576,4096)</td><td>bf16</td><td>L = 16×32×48 = 24576</td></tr>
+<tr><td>音频 latent</td><td>z_a: [B,C_a,T_a,F_a] (1,8,126,16)</td><td>bf16</td><td>时长 121/24≈5.04s × 25 token/s ≈ 126</td></tr>
+<tr><td>音频 patchify / 投影</td><td>xa: [B,L_a,C_a] (1,126,128) → (1,126,2048)</td><td>bf16</td><td>b t (c f) 展平后 Linear 128→2048</td></tr>
+<tr><td>视频文本条件</td><td>context: [B,T,C] (1,1024,4096)</td><td>bf16</td><td>Gemma 补零至 1024 + connector</td></tr>
+<tr><td>音频文本条件</td><td>context_a: [B,T,C_a] (1,1024,2048)</td><td>bf16</td><td>同上游，音频专用 connector</td></tr>
+<tr><td>视频 Head 输出</td><td>vx: [B,L,C] (1,24576,128)</td><td>bf16</td><td>LayerNorm(no-affine) + scale-shift + Linear 4096→128</td></tr>
+<tr><td>Unpatchify</td><td>epsilon_v: [B,C,F',H',W'] (1,128,16,32,48)</td><td>bf16</td><td>还原视频；音频 epsilon_a: [1,8,126,16]</td></tr>
+<tr><td>视频 VAE 解码</td><td>video: [B,C,F,H,W] (1,3,121,1536,1024)</td><td>fp32</td><td>时间 tiled 解码，重叠 blend，clamp [0,1]</td></tr>
+<tr><td>音频 VAE 解码</td><td>mel: [B,2,T_m,F_m] (1,2,501,64)</td><td>fp32</td><td>latent 4× 时间上采样（因果修正 −3 帧）→ mel</td></tr>
+<tr><td>Vocoder</td><td>audio: [B,2,N] (1,2,120240)</td><td>fp32</td><td>501 mel 帧 ×160 hop ×1.5（16k→24k）→ 24kHz 立体声</td></tr>
+</tbody>
+</table>
+<div class="note">token 数公式：视频 L = F'·H'·W'（patch=1，无需分 patch）；音频 L = 时长 × (16000/160/4) = 时长 × 25。Stage 1 视频 6144 + 音频 126 = 6270 token/步；Stage 2 24576 + 126 = 24702 token/步。混合精度策略：主干 bf16，fp32 关键路径为噪声采样、时间/调制嵌入、Euler 步、denoise 统计、VAE 统计与 I/O、vocoder 全程，详见 §3.3。</div>
+
+<h2 id="sec2">2. 关键模块</h2>
+<p>按重要性顺序：DiT 主干（不对称双流块、注意力内部、RoPE、Head/Patchify、条件与调制）→ 文本编码器（Gemma 3 + 多层特征提取 + connector）→ 视频 VAE 编码器 → 视频 VAE 解码器 → 音频 VAE + vocoder → 空间上采样器。</p>
+
+<h3>2.1 DiT 主干总览</h3>
+<p>主干 <code>LTXModel</code><sup><a href="#ref2">[2]</a></sup> 同时处理视频与音频两条 Modality：<code>video_args_preprocessor</code> / <code>audio_args_preprocessor</code> 把两条流的 latent、逐 token 时间步、位置网格、文本 context 打包成 <code>TransformerArgs</code>，送入共享的 48 层 <code>BasicAVTransformerBlock</code>（每块内部同时运行视频支路与音频支路，并交换 A↔V 交叉注意力），输出经各自的 Head（LayerNorm + scale-shift + Linear）还原维度。视频流用 3D RoPE、音频流用 1D RoPE。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    ZV["z_v"] -->|"z_v: [B,C,F',H',W'] (1,128,16,32,48)"| PV["patchify"]
+    PV -->|"x_v: [B,L,C] (1,24576,128)"| PVL["patchify_proj"]
+    PVL -->|"x: [B,L,C] (1,24576,4096)"| BLK["BasicAVTransformerBlock ×48"]
+    ZA["z_a"] -->|"z_a: [B,C_a,T_a,F_a] (1,8,126,16)"| PA["audio_patchify"]
+    PA -->|"xa_v: [B,L_a,C_a] (1,126,128)"| PAL["audio_patchify_proj"]
+    PAL -->|"xa: [B,L_a,C_a] (1,126,2048)"| BLK
+    BLK -->|"x: [B,L,C] (1,24576,4096)"| HV["head"]
+    HV -->|"vx: [B,L,C] (1,24576,128)"| UV["unpatchify"]
+    UV -->|"epsilon_v: [B,C,F',H',W'] (1,128,16,32,48)"| EV["epsilon_v"]
+    BLK -->|"xa: [B,L_a,C_a] (1,126,2048)"| HA["audio_head"]
+    HA -->|"ax: [B,L_a,C_a] (1,126,128)"| UA["unpatchify"]
+    UA -->|"epsilon_a: [B,C_a,T_a,F_a] (1,8,126,16)"| EA["epsilon_a"]
+    CON["context"] -.->|"context: [B,T,C] (1,1024,4096)"| BLK
+    CONA["context_a"] -.->|"context_a: [B,T,C_a] (1,1024,2048)"| BLK
+
+    class BLK core;
+    class PV,PVL,PA,PAL,HV,HA,UV,UA key;
+    class ZV,ZA,EV,EA,CON,CONA aux;
+</div>
+<div class="diag-cap">图 2：DiT 主干总览。两条流并行进入共享 48 层双流块；输出 Head 各自还原通道数。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>patchify / patchify_proj</td><td>(in) 128, (out) 4096</td><td>einops 展平 + Linear</td></tr>
+<tr><td>audio_patchify / audio_patchify_proj</td><td>(in) 128, (out) 2048</td><td>b c t f → b t (c f) + Linear</td></tr>
+<tr><td>BasicAVTransformerBlock ×48</td><td>(dim) 4096, (audio_dim) 2048, (heads) 32, (head_dim) 128/64, (ffn) 16384/8192</td><td>双流四步（图 3）</td></tr>
+<tr><td>head / audio_head</td><td>(in) 4096/2048, (out) 128</td><td>LayerNorm(no-affine) + scale-shift + Linear</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>z_v / x / vx / epsilon_v</td><td>[1,128,16,32,48] / [1,24576,4096] / [1,24576,128] / [1,128,16,32,48]</td><td>bf16</td></tr>
+<tr><td>z_a / xa / epsilon_a</td><td>[1,8,126,16] / [1,126,2048] / [1,8,126,16]</td><td>bf16</td></tr>
+<tr><td>context / context_a</td><td>[1,1024,4096] / [1,1024,2048]</td><td>bf16</td></tr>
+</table>
+
+<div class="note">系列差异（就地说明）：<code>LTXModelType</code> 支持 AudioVideo / VideoOnly / AudioOnly 三种模型类型，纯视频或纯音频推理时只实例化对应支路。19B 模型文本投影在主干内（<code>caption_proj_before_connector=False</code>，<code>PixArtAlphaTextProjection</code> 4096→4096），22B 模型投影在文本编码器侧（主干不建投影）。</div>
+
+<h3>2.2 双流块（BasicAVTransformerBlock）</h3>
+<p>每个双流块顺序执行四步：<strong>1)</strong> 流内自注意力（视频 3D RoPE / 音频 1D RoPE）；<strong>2)</strong> 文本交叉注意力（可选 <code>cross_attention_adaln</code> 的 Q/KV AdaLN 调制）；<strong>3)</strong> 双向 A↔V 交叉注意力（1D 时间 RoPE，跨模态 AdaLN 门控）；<strong>4)</strong> FFN。AdaLN-single（PixArt-Alpha 式<sup><a href="#ref9">[9]</a></sup>）把时间嵌入经 SiLU+Linear 展开为 6 通道 shift/scale/gate，分别作用在自注意力前、FFN 前，gate 乘在残差分支上。视频支路宽 4096、音频支路窄 2048（不对称）。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [B,L,C] (1,24576,4096)"| RN1["RMSNorm"]
+    RN1 --> SA1["self_attn"]
+    SA1 --> A1["add"]
+    A1 --> CA1["cross_attn"]
+    CA1 --> A2["add"]
+    A2 --> RN2["RMSNorm"]
+    RN2 --> A2V["audio_to_video_attn"]
+    A2V --> A3["add"]
+    A3 --> RN3["RMSNorm"]
+    RN3 --> FF["ffn"]
+    FF --> A4["add"]
+    A4 -->|"x: [B,L,C] (1,24576,4096)"| XO["x"]
+
+    subgraph AUD["audio_stream"]
+        XA["xa"] -->|"xa: [B,L_a,C_a] (1,126,2048)"| RN4["RMSNorm"]
+        RN4 --> SA2["self_attn"]
+        SA2 --> CA2["cross_attn"]
+        CA2 --> V2A["video_to_audio_attn"]
+        V2A --> FF2["ffn"]
+        FF2 -->|"xa: [B,L_a,C_a] (1,126,2048)"| AO["xa"]
+    end
+
+    AD["AdaLN"] -.->|"e: [B,L,6,C] (1,24576,6,4096)"| RN1
+    AD -.->|"e"| RN2
+    AD -.->|"e"| RN3
+    X ~~~ XA
+    SA1 ~~~ SA2
+    CA1 ~~~ CA2
+    A2V ~~~ V2A
+    FF ~~~ FF2
+
+    class SA1,CA1,A2V,V2A,FF,SA2,CA2,FF2 core;
+    class RN1,RN2,RN3,RN4,A1,A2,A3,A4,AD aux;
+    class X,XO,XA,AO aux;
+</div>
+<div class="diag-cap">图 3：双流块内部结构。视频支路为主脊柱，音频支路为并排的窄流（不可见连线对齐行）；AdaLN 单节点，表达式见规格表。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>self_attn / audio_attn1</td><td>(num_heads) 32, (head_dim) 128/64, (window) (-1,-1)</td><td>QK-RMSNorm + RoPE + FlashAttention（图 5）</td></tr>
+<tr><td>cross_attn / audio_attn2</td><td>(heads) 32, (head_dim) 128/64, (ctx) 4096/2048</td><td>文本 CA，可选 cross_attention_adaln</td></tr>
+<tr><td>audio_to_video_attn / video_to_audio_attn</td><td>(heads) 32, (head_dim) 64, (ctx) 2048/4096</td><td>1D 时间 RoPE（图 4）</td></tr>
+<tr><td>ffn / audio_ff</td><td>(in) 4096/2048, (ffn) 16384/8192, (act) GELU-approx</td><td>两层 Linear</td></tr>
+<tr><td>AdaLN</td><td>e=(modulation+e).chunk(6); norm(x)*(1+e1)+e0; x+y*e2; norm(x)*(1+e4)+e3; x+y*e5</td><td>PixArtAlpha AdaLN-single，6 通道</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>x / xa</td><td>[1,24576,4096] / [1,126,2048]</td><td>bf16</td></tr>
+<tr><td>e（AdaLN）</td><td>[1,24576,6,4096]</td><td>fp32（关键路径）</td></tr>
+</table>
+
+<h3>2.3 A↔V 交叉注意力与跨模态 AdaLN</h3>
+<p>双向交叉注意力是音视频同步的关键<sup><a href="#ref1">[1]</a></sup>：A2V 用「Q 取视频、K/V 取音频」，V2A 反向。注意力使用 1D 时间 RoPE（<code>cross_positional_embeddings</code>），只对齐时间轴、不做空间对齐。AdaLN 门控分两路：<code>scale_shift_timestep</code> 由本流时间步生成（<code>cross_scale_shift_adaln</code>，4 通道 scale/shift 前 2 路给 A2V、后 2 路给 V2A），<code>gate_timestep</code> 由<strong>对方</strong>模态的 sigma 生成（<code>cross_gate_adaln</code>，1 通道 gate），从而让一方的接受程度随另一方的噪声水平动态调节（跨模态 AdaLN）<sup><a href="#ref1">[1]</a></sup>。A2V 取 vx 的 pre-AV 快照、V2A 取 ax 的 pre-AV 快照，保证方向顺序不引入偏置。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [B,L,C] (1,24576,4096)"| QV["to_q"]
+    XA["xa"] -->|"xa: [B,L_a,C_a] (1,126,2048)"| KV["to_kv"]
+    QV -->|"q: [B,N,S,D] (1,32,24576,64)"| A2V["audio_to_video_attn"]
+    KV -->|"kv: [B,N,S_a,D] (1,32,126,64)"| A2V
+    A2V -->|"out: [B,L,C] (1,24576,4096)"| O1["add"]
+    XA --> QV2["to_q"]
+    X --> KV2["to_kv"]
+    QV2 -->|"q: [B,N,S,D] (1,32,126,64)"| V2A["video_to_audio_attn"]
+    KV2 -->|"kv: [B,N,S,D] (1,32,24576,64)"| V2A
+    V2A -->|"out: [B,L_a,C_a] (1,126,2048)"| O2["add"]
+    AD["AdaLN"] -.-> QV
+    AD -.-> KV
+    AD -.-> A2V
+    AD -.-> QV2
+    AD -.-> KV2
+    AD -.-> V2A
+
+    class A2V,V2A core;
+    class QV,KV,QV2,KV2 key;
+    class X,XA,O1,O2,AD aux;
+</div>
+<div class="diag-cap">图 4：双向 A↔V 交叉注意力（1D 时间 RoPE）与跨模态 AdaLN 门控。scale_shift_table 5 通道：前 4 路 scale/shift（A2V/V2A 各 2）+ 1 路 gate。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>audio_to_video_attn</td><td>(q_dim) 4096, (kv_dim) 2048, (heads) 32, (head_dim) 64</td><td>Q=视频, K/V=音频；输出经 to_out 回 4096</td></tr>
+<tr><td>video_to_audio_attn</td><td>(q_dim) 2048, (kv_dim) 4096, (heads) 32, (head_dim) 64</td><td>Q=音频, K/V=视频；输出回 2048</td></tr>
+<tr><td>AdaLN（跨模态）</td><td>scale/shift = 本流 t → cross_scale_shift_adaln；gate = 对方 sigma → cross_gate_adaln</td><td>5 通道 scale_shift_table</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>q / kv</td><td>[1,32,24576,64] / [1,32,126,64]</td><td>bf16</td></tr>
+<tr><td>out</td><td>[1,24576,4096] / [1,126,2048]</td><td>bf16</td></tr>
+</table>
+
+<h3>2.4 注意力内部与 RoPE</h3>
+<p>所有注意力（自注意力、文本 CA、A↔V CA、connector 内的 1D 注意力）共用 <code>Attention</code> 封装：<code>to_q/k/v</code> 投影后先做 QK-RMSNorm（对每个 head 的 q、k 归一化），再施加 RoPE，最后进后端 kernel。后端由 <code>AttentionFunction</code> 自动选择：Hopper (sm_90) 用 FA3、数据中心 Blackwell (sm_100) 用 FA4（消费级 sm_120 不用 FA4）、macOS/MPS 用 Apple 融合 SDPA、其余走 torch SDPA 全后端优先级派发（mask 路径由 SDPA 处理，FA3/FA4 不支持 mask）<sup><a href="#ref2">[2]</a></sup>。扰动机制（STG 用）支持跳过自注意力/交叉注意力的 Q/K 路径：全扰动时直接以 V 投影旁路，实现「注意力旁路」式引导。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [B,L,C] (1,24576,4096)"| QKV["QKV_proj"]
+    QKV -->|"qkv: [B,L,C] (1,24576,12288)"| QN["QK_RMSNorm"]
+    QN --> ROT["RoPE"]
+    ROT -->|"qk: [B,N,S,D] (1,32,24576,128)"| FA["flash_attention"]
+    FA -->|"o: [B,N,S,D] (1,32,24576,128)"| OP["O_proj"]
+    OP -->|"x: [B,L,C] (1,24576,4096)"| XO["x"]
+
+    class FA core;
+    class QKV,OP key;
+    class X,QN,ROT,XO aux;
+</div>
+<div class="diag-cap">图 5：注意力内部流程（QK-RMSNorm → RoPE-3D → FlashAttention）。S 为当前注意力的序列长（视频 24576、音频 126、文本 1024）。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>QKV_proj</td><td>(in) 4096, (out) 12288, (heads) 32, (head_dim) 128</td><td>to_q/to_k/to_v 三投影</td></tr>
+<tr><td>QK_RMSNorm</td><td>(norm) 逐 head RMS</td><td>fp32 统计</td></tr>
+<tr><td>RoPE</td><td>(type) 3D split / 1D, (theta) 10000, (max_pos) [20,2048,2048] / [20]</td><td>head_dim 128 → 64 对 cos/sin</td></tr>
+<tr><td>flash_attention</td><td>(scale) 1/√128, (window) global</td><td>FA3 / FA4 / SDPA 自动选择</td></tr>
+<tr><td>O_proj</td><td>(in) 4096, (out) 4096</td><td>to_out</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>qkv / qk / o</td><td>[1,24576,12288] / [1,32,24576,128] / [1,32,24576,128]</td><td>bf16</td></tr>
+<tr><td>QK_RMSNorm 统计量</td><td>—</td><td>fp32</td></tr>
+</table>
+
+<div class="note">RoPE 分频段核算：video inner_dim 4096，n_elem = 2×3 轴 = 6，每轴 4096//6 ≈ 682 频率 → 三轴共 2046 + 2 填充 = 2048（= head_dim//2 × 32 头），即每头 64 对；audio inner_dim 2048，n_elem = 2×1 = 2，每轴 1024 → 每头 32 对 = head_dim 64。位置由 patch 网格中点（<code>use_middle_indices_grid=True</code>）映射到像素坐标并除以 fps 得到秒级时间。</div>
+
+<h3>2.5 条件与调制、Head 与 Patchify/Unpatchify</h3>
+<p><strong>时间调制：</strong><code>AdaLayerNormSingle</code> 把 <code>t × 1000</code> 经 PixArtAlpha 组合时间嵌入（sinus 256 → Linear → SiLU → Linear）展开为每块 6 通道 shift/scale/gate；输出 Head 复用同一嵌入再做 2 通道 scale-shift（LayerNorm 无 affine + <code>scale_shift_table</code>），最后 <code>proj_out</code> 投影回 latent 通道。<strong>Patchify/Unpatchify：</strong>视频用 einops 在 latent 空间直接展平（patch=1×1×1，故 token 数 = F'·H'·W'，与 LTX-Video 的 3D Conv patch 不同），音频把 <code>(c f)</code> 展平为 128 维 token；Head 后反向还原。<strong>图像/参考条件（I2V / IC-LoRA）：</strong>首帧图像经视频编码器编码后以 <code>VideoConditionByLatentIndex</code> 注入（denoise_mask 置 0 区域保真），其它帧为 <code>VideoConditionByKeyframeIndex</code> 关键帧条件；条件 token 追加在序列尾部，输出前 <code>clear_conditioning</code> 截断。</p>
+
+<h3>2.6 文本编码器：Gemma 3 + 多层特征提取 + Thinking Tokens</h3>
+<p>文本管线分三段<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref2">[2]</a></sup>：1）<strong>Gemma 3-12B 主干</strong>（decoder-only、causal attention，QAT q4_0 量化权重，冻结），tokenizer 统一补零至 1024，输出全部层 hidden states <code>[B,1024,D_g,L_g]</code>（D_g≈3584，L_g≈48）；2）<strong>多层特征提取器</strong>：对每一 token 在层维做逐 token RMSNorm（V2，22B）或 masked mean/range 归一化（V1，19B），展平为 <code>[B,1024,D_g×L_g]</code>，用 learnable <code>video_aggregate_embed / audio_aggregate_embed</code> 两个投影（W，<code>_rescale_norm</code> 缩放）分别压到 4096 / 2048；3）<strong>1D 双向连接器</strong>：视频/音频各一个 <code>Embeddings1DConnector</code>（默认 30 头 × 128，22B 输出 4096/2048 以匹配 cross_attention_dim），用 128 个 learnable registers（thinking tokens）替换 padded 位置，经 2 层双向 Transformer（RoPE 1D）混合，输出 <code>[1,1024,4096]</code> / <code>[1,1024,2048]</code>。视频与音频从同一 prompt 得到<strong>不同</strong>的条件，利于语音-口型-语义解耦。另支持 <code>enhance_prompt</code> 用 Gemma 自回归改写 prompt（T2V/I2V 系统提示词）。</p>
+
+<table>
+<thead>
+<tr><th>项</th><th>Gemma 主干</th><th>特征提取</th><th>连接器（video / audio）</th></tr>
+</thead>
+<tbody>
+<tr><td>结构</td><td>Gemma 3-12B（decoder-only LLM）</td><td>全层 hidden concat + 投影 W</td><td>1D 双向 Transformer + learnable registers</td></tr>
+<tr><td>输出</td><td>[B,1024,D_g,L_g]（全层）</td><td>[B,1024,D_g×L_g] → 4096 / 2048</td><td>[1,1024,4096] / [1,1024,2048]</td></tr>
+<tr><td>精度</td><td>bf16（QAT q4_0 权重）</td><td>bf16</td><td>bf16</td></tr>
+<tr><td>冻结</td><td>是（仅初训投影 W 时短暂联合）</td><td>W 训练后冻结</td><td>随主干训练</td></tr>
+<tr><td>用途</td><td>—</td><td>—</td><td>主干文本 CA 的逐 token 条件</td></tr>
+</tbody>
+</table>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    P["prompt"] -->|"tokens: [B,T] (1,1024)"| G["Gemma3"]
+    G -->|"hs: [B,T,C_g,L_g] (1,1024,3584,48)"| FE["FeatureExtractorV2"]
+    FE -->|"feats: [B,T,CgL] (1,1024,172032)"| VE["video_aggregate_embed"]
+    FE -->|"feats"| AE["audio_aggregate_embed"]
+    VE -->|"f: [B,T,C] (1,1024,4096)"| VC["Embeddings1DConnector"]
+    AE -->|"f: [B,T,C_a] (1,1024,2048)"| AC["Embeddings1DConnector"]
+    VC -->|"context: [B,T,C] (1,1024,4096)"| CV["context"]
+    AC -->|"context_a: [B,T,C_a] (1,1024,2048)"| CA["context_a"]
+    REG["registers"] -.-> VC
+    REG -.-> AC
+
+    class G,FE,VE,AE,VC,AC key;
+    class P,REG,CV,CA aux;
+</div>
+<div class="diag-cap">图 6：文本编码管线。registers（thinking tokens）为旁路，替代 padded 位置提供可训练的全局信息载体。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>Gemma3</td><td>(layers) 48, (dim) 3584, (ctx) 1024, (quant) QAT q4_0</td><td>decoder-only，冻结</td></tr>
+<tr><td>FeatureExtractorV2</td><td>(norm) 逐 token RMS，投影 video_aggregate_embed 4096 / audio_aggregate_embed 2048</td><td>V2：22B；V1：masked mean/range</td></tr>
+<tr><td>Embeddings1DConnector</td><td>(heads) 30, (head_dim) 128, (layers) 2, (registers) 128</td><td>RoPE-1D 双向，registers 替换 padded</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>hs / feats</td><td>[1,1024,3584,48] / [1,1024,172032]</td><td>bf16</td></tr>
+<tr><td>context / context_a</td><td>[1,1024,4096] / [1,1024,2048]</td><td>bf16</td></tr>
+</table>
+
+<h3>2.7 视频 VAE 编码器</h3>
+<p>编码器沿用 LTX-Video 的因果 3D VAE 设计<sup><a href="#ref14">[14]</a></sup>：先做 4×4 patchify（像素换通道，3→48 通道），经 CausalConv3D <code>conv_in</code> 与下采样块序列压缩：<code>compress_space_res</code>（1,2,2）+ <code>compress_time_res</code>（2,1,1）+ 2× <code>compress_all_res</code>（2,2,2），总压缩 8×32×32。输出经 <code>PixelNorm</code> + SiLU + <code>conv_out</code>（UNIFORM logvar：128 均值 + 1 共享 logvar），取均值后按 <code>per_channel_statistics</code> 归一化（fp32 统计量）。推理编码大视频用空间 tiling（重叠 ≥64px）。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    V["video"] -->|"video: [B,C,F,H,W] (1,3,121,1536,1024)"| PT["patchify"]
+    PT -->|"h: [B,C_e,F,H,W] (1,48,121,384,256)"| CI["CausalConv3d"]
+    CI -->|"h: [B,C_e,F,H,W] (1,128,121,384,256)"| DB["Down_ResidualBlock ×4"]
+    DB -->|"h: [B,C_e,F',H',W'] (1,2048,16,32,48)"| NO["conv_out"]
+    NO -->|"h: [B,C_e,F',H',W'] (1,129,16,32,48)"| NM["PerChannelStatistics"]
+    NM -->|"z_v: [B,C,F',H',W'] (1,128,16,32,48)"| ZV["z_v"]
+
+    class PT,CI,DB,NO,NM key;
+    class V,ZV aux;
+</div>
+<div class="diag-cap">图 7：视频 VAE 编码器。通道按 multiplier=2 逐级翻倍（128→256→512→1024→2048）；最终 latent 128 通道、压缩 8×32×32。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>patchify</td><td>(patch) 4×4 空间, (in) 3, (out) 48</td><td>像素换通道</td></tr>
+<tr><td>CausalConv3d</td><td>(in) 48, (out) 128, (k) 3, (causal) 时间因果</td><td>conv_in</td></tr>
+<tr><td>Down_ResidualBlock ×4</td><td>compress_space_res / compress_time_res / 2× compress_all_res（multiplier 2）</td><td>↓(1,2,2) / ↓(2,1,1) / ↓(2,2,2)</td></tr>
+<tr><td>conv_out</td><td>(in) 2048, (out) 129</td><td>128 均值 + 1 共享 logvar（UNIFORM）</td></tr>
+<tr><td>PerChannelStatistics</td><td>(latent_channels) 128</td><td>fp32 统计量 normalize</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>video</td><td>[1,3,121,1536,1024]</td><td>fp32（输入）</td></tr>
+<tr><td>h（中间）</td><td>[1,48/128/2048/129,…]</td><td>bf16</td></tr>
+<tr><td>z_v</td><td>[1,128,16,32,48]</td><td>bf16</td></tr>
+</table>
+
+<h3>2.8 视频 VAE 解码器 + 时间分块</h3>
+<p>解码器镜像编码器（DepthToSpace 上采样 + ResNet + 注意力 mid block），latent <code>[B,128,F',H',W']</code> 解码为 <code>[B,3,8(F'−1)+1,32H',32W']</code>。支持 <code>timestep_conditioning</code>（注入小噪声 + 时间嵌入 scale-shift）与 <code>memory_efficient_decode</code>（按时间分块、重叠 blend）<sup><a href="#ref2">[2]</a></sup>。推理时 <code>tiled_decode</code> 按时间切块（默认 TilingConfig），块间用梯形 mask 加权融合，逐块产出视频帧以控制显存。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    ZV["z_v"] -->|"z_v: [B,C,F',H',W'] (1,128,16,32,48)"| CI["conv_in"]
+    CI -->|"h: [B,C_d,F',H',W'] (1,1024,16,32,48)"| UB["Up_ResidualBlock ×3"]
+    UB -->|"h: [B,C_d,F',H',W'] (1,128,16,32,48)"| NO["conv_out"]
+    NO -->|"h: [B,C_p,F,H,W] (1,48,121,384,256)"| UP["unpatchify"]
+    UP -->|"video: [B,C,F,H,W] (1,3,121,1536,1024)"| V["video"]
+
+    class CI,UB,NO,UP key;
+    class ZV,V aux;
+</div>
+<div class="diag-cap">图 8：视频 VAE 解码器（时间 tiled + 重叠 blend）。3 个 Up_ResidualBlock（compress_all 2³=8）；unpatchify 再 4× → 空间 32；F_out = 8·(F'−1)+1。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>conv_in</td><td>(in) 128, (out) 1024</td><td>feature = base 128 × 2³</td></tr>
+<tr><td>Up_ResidualBlock ×3</td><td>3× compress_all ↑(2,2,2)（multiplier 2）</td><td>时间 8×、空间 8×</td></tr>
+<tr><td>conv_out</td><td>(in) 128, (out) 48</td><td>3×16（unpatchify 前置）</td></tr>
+<tr><td>tiled_decode</td><td>(temporal) TilingConfig 默认, (blend) 梯形 mask</td><td>memory_efficient_decode</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>z_v</td><td>[1,128,16,32,48]</td><td>bf16</td></tr>
+<tr><td>video</td><td>[1,3,121,1536,1024]</td><td>fp32（clamp [0,1]）</td></tr>
+</table>
+
+<h3>2.9 音频 VAE + Vocoder</h3>
+<p>音频 VAE 是因果 2D 自编码器：输入 16kHz 立体声波形，每通道算 64 维 mel（hop 160、n_fft 1024），双通道沿通道维 concat（<code>[B,2,T,64]</code> → <code>conv_in 128→ch</code>），经 ch_mult=(1,2,4) 的三级 ResNet 下采样（时间 4×、频率 4×），mid block 含注意力，输出 <code>double_z=2×8</code> 通道、取均值得到 <code>[B,8,T/4,16]</code> latent（每 token ≈1/25s、128 维特征）<sup><a href="#ref1">[1]</a></sup>。解码器对称还原 mel <code>[B,2,4T,64]</code>。Vocoder 为 HiFi-GAN 改进：生成器输入 128 通道（2×64 mel）、输出 2 通道 24kHz 波形（upsample_rates [6,5,2,2,2] 共 240×，16k→24k），通道数相对原版加倍以支持立体声；LTX-2.3 为 BigVGAN v2（AMPBlock1 + SnakeBeta）+ BWE 残差上采样（<code>VocoderWithBWE</code>：vocoder 输出 → STFT mel → 第二生成器残差 + sinc 重采样 skip）。vocoder 全程 fp32（bf16 累加会显著劣化谱指标）<sup><a href="#ref2">[2]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    W["waveform"] -->|"waveform: [B,2,N_w] (1,2,80640)"| MEL["mel_spectrogram"]
+    MEL -->|"mel: [B,2,T_m,F_m] (1,2,504,64)"| ENC["AudioEncoder"]
+    ENC -->|"z_a: [B,C_a,T_a,F_a] (1,8,126,16)"| ZA["z_a"]
+    ZA --> DEC["AudioDecoder"]
+    DEC -->|"mel: [B,2,T_m,F_m] (1,2,501,64)"| VOC["Vocoder"]
+    VOC -->|"audio: [B,2,N] (1,2,120240)"| AO["audio"]
+
+    class MEL,ENC,DEC,VOC key;
+    class W,ZA,AO aux;
+</div>
+<div class="diag-cap">图 9：音频 VAE + vocoder。latent 时间压缩 4×（mel 504→126 帧）；vocoder 16k→24k 波形。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>mel_spectrogram</td><td>(hop) 160, (n_fft) 1024, (mel) 64/ch, (sr) 16000</td><td>立体声双通道</td></tr>
+<tr><td>AudioEncoder / AudioDecoder</td><td>(ch) 128, (ch_mult) (1,2,4), (z) 8, (res) 2, (down) 4× 时间/频率</td><td>因果 2D VAE</td></tr>
+<tr><td>Vocoder</td><td>(in) 128, (rates) [6,5,2,2,2], (kernel) [16,15,8,4,4], (out) 2ch 24kHz</td><td>HiFi-GAN / BigVGAN v2 + BWE（LTX-2.3）</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>mel</td><td>[1,2,504,64] / [1,2,501,64]</td><td>fp32</td></tr>
+<tr><td>z_a</td><td>[1,8,126,16]</td><td>bf16（主干）</td></tr>
+<tr><td>audio</td><td>[1,2,120240]</td><td>fp32 @24kHz（vocoder 全程 fp32）</td></tr>
+</table>
+
+<h3>2.10 空间上采样器（LatentUpsampler）</h3>
+<p>两阶段推理的 Stage 2 前，用独立上采样器把视频 latent 空间 2×<sup><a href="#ref1">[1]</a></sup>：先把 latent 按视频编码器统计量反归一化，经 <code>Conv3d</code> + GroupNorm + SiLU + 4× ResBlock → Conv3d(512→2048)+PixelShuffle(2) → 4× ResBlock → 最终 Conv 还原 128 通道，再重新归一化。上采样在 latent 空间进行，保持时间一致性；时间上采样器（temporal upscaler）模型结构同样受支持。</p>
+
+<h2 id="sec3">3. 推理优化</h2>
+
+<h3>3.1 计算量与计算强度（FLOPs 核算，主算例 Stage 2，batch=1）</h3>
+<p>以 Stage 2 为例（视频 S_v=24576、C_v=4096、ffn_v=16384，音频 S_a=126、C_a=2048、ffn_a=8192，文本 T=1024；A↔V 交叉注意力 N_av=32、D_av=64），按层核算单次前向 FLOPs<sup><a href="#ref2">[2]</a></sup>：</p>
+<table>
+<thead>
+<tr><th>分量</th><th>视频流 / 层</th><th>音频流 / 层</th></tr>
+</thead>
+<tbody>
+<tr><td>自注意力投影 QKV+O（4×GEMM）</td><td>4·2·S·C² ≈ 3.30e12</td><td>4·2·S_a·C_a² ≈ 4.2e9</td></tr>
+<tr><td>自注意力 QKᵀ + ·V（O(S²)）</td><td>2·2·N·S²·D ≈ 9.90e12</td><td>2·2·N·S_a²·D_a ≈ 0.13e9</td></tr>
+<tr><td>文本 CA（投影 + 注意力）</td><td>4·2·S·C² + 2·2·N·S·T·D ≈ 3.71e12</td><td>≈ 5.3e9</td></tr>
+<tr><td>A↔V 交叉注意力</td><td>A2V：to_q/out 2·S·C·C_av ×2 + 注意力 ≈ 0.85e12</td><td>V2A：to_k/v 2·S·C·C_av ×2 + … ≈ 0.85e12</td></tr>
+<tr><td>FFN（上 / 下投影）</td><td>2·2·S·C·ffn_v ≈ 6.60e12</td><td>2·2·S_a·C_a·ffn_a ≈ 8.5e9</td></tr>
+<tr><td>单层合计</td><td>≈ 2.44e13</td><td>≈ 0.87e12</td></tr>
+</tbody>
+</table>
+<p>单次前向（48 层双流）≈ 48 × (2.44e13 + 0.87e12) ≈ <strong>1.2 PFLOPs</strong>。注意力占比：视频流自注意力 QKᵀ·V 占单层 ≈42%（9.90/24.37e12），FFN ≈27%，投影 ≈31%——因 S 中等（24576）不如长序列模型那样被 O(S²) 主导。Stage 1（S=6144）≈ 0.2 PFLOPs（Stage 2 的 ≈1/6，注意力按 S² 下降更快）；论文 720p 官方基准分辨率更小，约 0.7 PFLOPs/前向。</p>
+<p><strong>算术强度与 Roofline：</strong>GEMM 权重复用强度 ≈ 2S/字节 = 2×24576/2 ≈ 2.5e4 FLOPs/B，远超机器平衡点（H100 ≈ 989 TFLOPs/3.35 TB/s ≈ 295；RTX 4090 ≈ 165）<sup><a href="#ref21">[21]</a></sup><sup><a href="#ref22">[22]</a></sup>，故主干为<strong>算力受限（compute-bound）</strong> → 优化重点是减 FLOPs（fp8、步数蒸馏、序列并行降每卡 S² 注意力）；norm/调制/RoPE 等向量链则是带宽受限。该结论是 §3.2–§3.7 各手段选型的前提。</p>
+
+<h3>3.2 多卡并行（官方：序列并行 SP + Tiled 数据并行 TDP + 多卡 Gemma + 分布式 VAE）</h3>
+<p>ltx-pipelines 提供 <code>*_mgpu.py</code> 与多卡控制器（torch elastic spawn 一进程一 GPU）。各策略机制与通信量（每前向、R 卡、bf16）<sup><a href="#ref2">[2]</a></sup>：</p>
+<table>
+<thead>
+<tr><th>策略</th><th>机制</th><th>通信量（近似公式）</th><th>LTX-2 Stage 2 估算</th></tr>
+</thead>
+<tbody>
+<tr><td>SP / Ulysses</td><td>视频 token 均匀分卡；注意力 all-to-all 交换 head（<code>all2all_cpp</code>），输出 all_gather；数值等价单卡</td><td>≈ L·2·B·S·(Hn·Dh)·c</td><td>48·2·24576·4096·2 ≈ 19 GB/前向 → NVLink 450–900 GB/s 下 21–43 ms，相对 ~1.2 s 计算可忽略</td></tr>
+<tr><td>Tiled 数据并行（TDP）</td><td>patchified latent 按空间 tile 轮转分卡、梯形 mask 加权 + all_reduce</td><td>≈ S·H·c（blend 归约）</td><td>专用于 Stage 2 高清细化（每 tile 仅局部上下文，非忠实、仅上采样用）</td></tr>
+<tr><td>多卡 Gemma</td><td>HF Accelerate <code>device_map</code> 跨卡切 Gemma 层，embedding NCCL 广播</td><td>embedding 量级</td><td>文本编码仅一次</td></tr>
+<tr><td>分布式 VAE 解码</td><td>latent 分块 + CUDA IPC 队列零拷贝汇聚融合</td><td>视频帧量级</td><td>tiled 输出，摊分显存</td></tr>
+</tbody>
+</table>
+<p>选型分析：注意力 FLOPs ∝ S²、SP 通信 ∝ S → 算通比 ∝ S，序列越长 SP 越优（同时把每卡注意力降到 O((S/R)²) 并分摊激活显存），故视频长序列用 SP；音频序列短（126）直接复制到各 rank，V2A 沿 head 维 all_gather。注意：工作副本为每卡<strong>全量权重</strong>，多卡主要省激活显存而非权重；干净权重备份经 <code>ShardedSD</code>（md5 分片）约 1/R 存储，供 LoRA 热切换（<code>TransformerWeightTracker</code>）。</p>
+
+<h3>3.3 低精量化（官方）</h3>
+<p>主干默认 bf16；fp32 关键路径：噪声采样（res_2s 用 fp64，MPS 降 fp32）、时间/调制嵌入的 sinusoidal 频率、Euler 步（<code>to_velocity</code> fp32 计算再转回）、denoise 后处理统计、VAE per-channel 统计、vocoder 全程 fp32（autocast 到 fp32 而非整模型 float）。官方量化三档：1）<strong>fp8-cast</strong>：把 transformer 块内 attention 的 QKV/O 与两个 FFN Linear 权重降为 fp8（e4m3）存储、推理时逐前向上转为 bf16 计算（覆盖层省 50% 权重存储），支持随机舍入；2）<strong>fp8-scaled-mm</strong>：配合预量化 checkpoint，用 <code>torch._scaled_mm</code> + 每张量 scale 真 FP8 矩阵乘（Hopper+ 推荐）；3）<strong>blockwise FP6/FP8</strong>（ltx-kernels 编译扩展）：权重按 128×128 块量化、专用 BlockwiseLinear kernel，并注入 Q8 激活路径。注意：<code>fp8-cast</code> 建议配 bf16 checkpoint，<code>fp8-scaled-mm</code> 必须配 fp8 checkpoint。</p>
+
+<h3>3.4 显存优化（官方 + 估算）</h3>
+<p>权重与激活估算（bf16 = 2 B/参；主算例 Stage 2）<sup><a href="#ref2">[2]</a></sup>：</p>
+<table>
+<thead>
+<tr><th>场景</th><th>模型</th><th>精度</th><th>权重</th><th>激活峰值/层</th><th>合计参考</th></tr>
+</thead>
+<tbody>
+<tr><td>单卡无 offload</td><td>22B（LTX-2.3）</td><td>bf16</td><td>44 GB</td><td>FFN 中间 24576×16384×2 ≈ 0.8 GB；注意力 ≈0.8 GB（FA 不落地 S²）</td><td>≈46 GB</td></tr>
+<tr><td>单卡无 offload</td><td>19B（LTX-2）</td><td>bf16</td><td>38 GB</td><td>同上 ≈0.8 GB</td><td>≈40 GB（官方注释 ≈28 GB，未含 Gemma）</td></tr>
+<tr><td>fp8-cast</td><td>22B</td><td>fp8 权重</td><td>≈30 GB（覆盖层减半）</td><td>≈0.8 GB</td><td>≈31 GB</td></tr>
+<tr><td>offload cpu</td><td>22B</td><td>bf16</td><td>44 GB 驻 CPU 固定缓冲</td><td>≈0.8 GB</td><td>≈36 GB RAM + 5 GB VRAM（官方）</td></tr>
+<tr><td>offload disk</td><td>22B</td><td>bf16</td><td>按需读 safetensors</td><td>≈0.8 GB</td><td>≈5 GB RAM + 5 GB VRAM（官方）</td></tr>
+</tbody>
+</table>
+<p>官方实现：1) <strong>Block Streaming</strong> 把 48 层 transformer 块逐块流式加载（RAM streaming 用固定 CPU 缓冲 + 预融合 LoRA；DISK streaming 后台线程读盘），GPU 每次只驻留 2 块权重；2) <strong>Offload</strong> <code>--offload none|cpu|disk</code>（上表后三行），Gemma 文本编码器同样可流式；3) <strong>alloc_trim_strategy</strong> 块用完即释放（to meta + 清缓存），阶段间默认清理；4) <strong>时间 tiled VAE 解码</strong>与空间 tiling 编码；5) <strong>分布式 VAE 解码</strong>摊分显存。streaming 仅支持 bf16 / fp8-cast（fuse_rule 限制）。</p>
+
+<h3>3.5 FA / 稀疏（官方）</h3>
+<p>注意力后端按硬件自动选择（§2.4）：Hopper FA3、Blackwell FA4（B200 验证 flash-attn-4 0.0b9）、Ampere/Ada/CPU 走 torch SDPA（CUDNN/FLASH/EFFICIENT/MATH 全优先级派发）、Apple Silicon 用 <code>mps-sdpa</code> 融合 MPSGraph kernel（避免长序列全 score 矩阵内存墙）。全程全局注意力、无稀疏窗口。官方提供 <code>torch.compile</code> 支持：按 block 编译（<code>CompilationConfig</code>，seq 维标 dynamic，CUDA graph 模式），扰动 mask 作为运行时 tensor 避免按扰动配置重编译。另提供 QK-Norm + RoPE 的 fused kernel（ltx-kernels <code>rms_norm_rope</code>）。</p>
+
+<h3>3.6 少步蒸馏（官方）</h3>
+<p>1) <strong>DistilledPipeline</strong>：官方蒸馏权重 + 预定义 8 个 sigma（Stage1）+ 4 个 sigma（Stage2），无 CFG 单前向，最快；2) <strong>distilled LoRA</strong>：TI2VidTwoStages 的 Stage 2 用 distilled LoRA（384 秩）做 3–4 步细化；3) <strong>res_2s 二阶采样</strong>（HQ pipeline）：Runge-Kutta 中点 + SDE 噪声注入 + bong 迭代锚点细化，15 步达更高画质；4) <strong>梯度估计采样</strong>：velocity 前向差分修正（ge_gamma=2.0），40 步可减到 20–30 步；5) <strong>CFG++ 修正 Euler</strong>：用无条件预测作 ODE 导数方向 + ancestral 噪声。dev 模型默认 40 步（LTX-2.0）/ 30 步（LTX-2.3）。</p>
+
+<h3>3.7 融合算子（核心双流块）</h3>
+<p>以视频支路为例（S=24576、C=4096、ffn=16384，文本 T=1024，音频 S_a=126）算子分类<sup><a href="#ref2">[2]</a></sup>：</p>
+<table>
+<thead>
+<tr><th>算子</th><th>类型</th><th>输入 shape</th><th>输出 shape</th><th>瓶颈</th></tr>
+</thead>
+<tbody>
+<tr><td>RMSNorm + AdaLN 调制</td><td>向量（逐行归约 + 逐元素）</td><td>[24576,4096] + e[B,L,6,C]</td><td>[24576,4096]</td><td>带宽</td></tr>
+<tr><td>QKV 投影（3×GEMM）</td><td>矩阵</td><td>[24576,4096] × [4096,12288]</td><td>[24576,12288]</td><td>算力</td></tr>
+<tr><td>QK-RMSNorm + RoPE-3D</td><td>向量</td><td>[24576,32,128]</td><td>同左</td><td>带宽</td></tr>
+<tr><td>FlashAttention（QKᵀ+softmax+·V）</td><td>已融合矩阵</td><td>q/k/v [24576,32,128]</td><td>[24576,32,128]</td><td>算力</td></tr>
+<tr><td>O 投影 + 残差 + 门控</td><td>矩阵 + 向量</td><td>[24576,4096]</td><td>[24576,4096]</td><td>算力/带宽</td></tr>
+<tr><td>FFN 上投影（含 GELU）</td><td>矩阵（已并 GELU）</td><td>[24576,4096] × [4096,16384]</td><td>[24576,16384]</td><td>算力</td></tr>
+<tr><td>FFN 下投影</td><td>矩阵</td><td>[24576,16384] × [16384,4096]</td><td>[24576,4096]</td><td>算力</td></tr>
+<tr><td>文本 CA k/v 投影</td><td>矩阵</td><td>[1024,4096] × [4096,4096]</td><td>[1024,4096]</td><td>算力（可缓存）</td></tr>
+<tr><td>A↔V 交叉 Q/K/V + O</td><td>矩阵</td><td>[24576,4096] / [126,2048] ↔ [2048]</td><td>[24576,4096] / [126,2048]</td><td>算力</td></tr>
+</tbody>
+</table>
+<p>融合建议：1) <strong>QKV 单 GEMM</strong>：三张投影权重拼成 [4096,12288] 一次 kernel（文本 CA / A↔V 同理）；2) <strong>GEMM + epilogue</strong>：FFN 上投影已内联 GELU（GELUApprox），O 投影可把「残差 + 门控」折进 epilogue；3) <strong>向量链融合</strong>：norm + AdaLN 调制链、残差 + gate → 下一 norm 跨层合并；4) <strong>FlashAttention</strong> 已融合 QKᵀ+softmax+·V，其 prologue（QK-RMSNorm + RoPE）已由 ltx-kernels <code>rms_norm_rope</code> 融合；5) <strong>文本 K/V 缓存</strong>：Gemma 输出跨去噪步恒定，缓存 k_text/v_text 免每步重投影。每双流层约 28 个 GEMM（视频 14 + 音频 14，算力受限）vs 30+ 向量算子（带宽受限）；融合方向是把向量算子折叠进 GEMM epilogue，把内存受限步数转成算力受限。</p>
+
+<h3>3.8 其他（官方）</h3>
+<p>1) <strong>两阶段多尺度推理</strong>：0.5MP base + latent 上采样 + 分块细化，1080p 不超显存；2) <strong>modality-CFG</strong>：text 引导 st 与跨模态引导 sm 独立控制，默认 video st=3/sm=3、audio st=7/sm=3，配合 STG（扰动特定层自注意力）+ rescale；引导 pass 合并为单次 batched 前向（cond/uncond/perturbed/modality 四路）；3) <strong>自动 prompt 增强</strong>（enhance_prompt，Gemma 改写）；4) 官方测速：H100 19B 音视频 121 帧 720p 约 1.22s/步（vs Wan 2.2-14B 22.30s，≈18×，详见 §4）；支持最长约 20s 连续视频；5) <strong>LoRA / IC-LoRA 生态</strong>：相机控制、HDR、LipDub、关键帧插值、Retake 等多种官方 LoRA 与流水线。</p>
+
+<h2 id="sec4">4. 性能与加速数据</h2>
+<p>所有数字均标注来源与配置（分辨率/帧数/步数/精度）；GPU 算力对比见 §3.1 的 Roofline 分析（本节约表不含算力表）。官方数据来自论文 Table 1<sup><a href="#ref1">[1]</a></sup> 与仓库代码注释/README<sup><a href="#ref2">[2]</a></sup>。</p>
+
+<h3>4.1 官方性能数据表</h3>
+<table>
+<thead>
+<tr><th>模型</th><th>卡</th><th>分辨率 / 帧数</th><th>步数 / 配置</th><th>时间</th><th>峰值显存</th><th>来源</th></tr>
+</thead>
+<tbody>
+<tr><td>LTX-2（19B AV）</td><td>H100</td><td>720p，121 帧</td><td>单步 Euler，CFG=1</td><td>1.22 s/步</td><td>—</td><td>论文 Table 1<sup><a href="#ref1">[1]</a></sup></td></tr>
+<tr><td>Wan 2.2-14B</td><td>H100</td><td>720p，121 帧</td><td>单步 Euler，CFG=1</td><td>22.30 s/步</td><td>—</td><td>论文 Table 1<sup><a href="#ref1">[1]</a></sup></td></tr>
+<tr><td>LTX-2（offload none）</td><td>任意</td><td>—</td><td>全量权重驻显存</td><td>—</td><td>≈28 GB VRAM</td><td>代码注释<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>LTX-2（offload cpu）</td><td>任意</td><td>—</td><td>权重驻 CPU 固定缓冲</td><td>—</td><td>≈36 GB RAM + 5 GB VRAM</td><td>代码注释<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>LTX-2（offload disk）</td><td>任意</td><td>—</td><td>权重按需读盘</td><td>—</td><td>≈5 GB RAM + 5 GB VRAM</td><td>代码注释<sup><a href="#ref2">[2]</a></sup></td></tr>
+</tbody>
+</table>
+<p>官方称 LTX-2 相对 Wan 2.2 约 18× 快，主要来自高压缩 VAE（视频 8×32×32 仅 128 通道、音频 1/25s token）大幅削减 token 数与注意力开销，不对称双流（窄音频流）进一步省算力；更高分辨率/更长时长时优势进一步扩大<sup><a href="#ref1">[1]</a></sup>。</p>
+
+<h3>4.2 加速效果表</h3>
+<table>
+<thead>
+<tr><th>加速手段</th><th>前 → 后（步数 / 前向 / 显存）</th><th>加速比 / 效果</th><th>属性</th><th>来源</th></tr>
+</thead>
+<tbody>
+<tr><td>DistilledPipeline（无 CFG）</td><td>dev 30–40 步 × CFG 四路前向 → 8 + 3–4 步 × 单前向</td><td>≈10× 前向次数下降</td><td>官方权重</td><td>README<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>fp8-cast 量化</td><td>覆盖层权重 bf16 → fp8</td><td>覆盖层权重存储 −50%</td><td>官方</td><td>代码<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>offload disk</td><td>≈28 GB VRAM → ≈5 GB VRAM</td><td>消费卡可跑 19B/22B</td><td>官方</td><td>代码注释<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>block streaming</td><td>48 层权重逐块驻留 2 块</td><td>22B 跑小显存卡</td><td>官方</td><td>代码<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>gradient estimation</td><td>40 步 → 20–30 步</td><td>≈1.3–2× 步数下降</td><td>官方</td><td>文档<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>res_2s 二阶 + HQ</td><td>30 → 15 步</td><td>≈2× 步数下降（画质更高）</td><td>官方</td><td>文档<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>序列并行（SP）</td><td>每卡注意力 O(S²) → O((S/R)²)</td><td>长序列激活/算力 ∝ 1/R</td><td>官方多卡</td><td>文档<sup><a href="#ref2">[2]</a></sup></td></tr>
+</tbody>
+</table>
+
+<div class="note">内存受限 vs 算力受限分析：主干 GEMM 算术强度 ≈2.5e4 FLOPs/B，远超机器平衡（H100≈295、RTX 4090≈165，§3.1），为算力受限 → 主要靠减 FLOPs（fp8、步数蒸馏、SP 降每卡 S²）而非提带宽；FlashAttention 消除 O(S²) 显存后，激活峰值由 FFN 中间层（≈0.8 GB）主导。消费卡（24GB，算力比 ≈0.17）：fp8-cast + offload（cpu/disk）+ distilled 三步组合即可运行 22B 模型；数据中心卡（H100/B200）：SP 多卡主要缩短长序列每卡 S² 注意力与激活显存，墙钟加速受 NVLink 通信与算力共同制约。</div>
+
+<h2 id="sec5">5. 参考文献</h2>
+<h3>官方资料</h3>
+<ol class="ref-list">
+<li id="ref1">HaCohen, Y., et al. "LTX-2: Efficient Joint Audio-Visual Foundation Model." arXiv:2601.03233, 2026. <a href="https://arxiv.org/abs/2601.03233">https://arxiv.org/abs/2601.03233</a></li>
+<li id="ref2">Lightricks. "LTX-2" 官方 GitHub 仓库（ltx-core / ltx-pipelines / ltx-trainer）. <a href="https://github.com/Lightricks/LTX-2">https://github.com/Lightricks/LTX-2</a></li>
+<li id="ref3">Lightricks. "LTX-2.3" Hugging Face 模型卡与权重（22B dev/distilled、spatial/temporal upscaler、LoRAs）. <a href="https://huggingface.co/Lightricks/LTX-2.3">https://huggingface.co/Lightricks/LTX-2.3</a></li>
+<li id="ref4">Google. "gemma-3-12b-it-qat-q4_0-unquantized" 文本编码器权重. <a href="https://huggingface.co/google/gemma-3-12b-it-qat-q4_0-unquantized">https://huggingface.co/google/gemma-3-12b-it-qat-q4_0-unquantized</a></li>
+</ol>
+<h3>底层技术论文</h3>
+<ol class="ref-list" start="5">
+<li id="ref5">Peebles, W., &amp; Xie, S. "Scalable Diffusion Models with Transformers." (DiT) arXiv:2212.09748. <a href="https://arxiv.org/abs/2212.09748">https://arxiv.org/abs/2212.09748</a></li>
+<li id="ref6">Su, J., et al. "RoFormer: Enhanced Transformer with Rotary Position Embedding." (RoPE) arXiv:2104.09864. <a href="https://arxiv.org/abs/2104.09864">https://arxiv.org/abs/2104.09864</a></li>
+<li id="ref7">Lipman, Y., et al. "Flow Matching for Generative Modeling." arXiv:2210.02747. <a href="https://arxiv.org/abs/2210.02747">https://arxiv.org/abs/2210.02747</a></li>
+<li id="ref8">Ho, J., &amp; Salimans, T. "Classifier-Free Diffusion Guidance." arXiv:2207.12598. <a href="https://arxiv.org/abs/2207.12598">https://arxiv.org/abs/2207.12598</a></li>
+<li id="ref9">Ma, J., et al. "PixArt-α: Fast Training of Diffusion Transformer for Photorealistic Text-to-Image Synthesis." (AdaLN-single) arXiv:2310.00426. <a href="https://arxiv.org/abs/2310.00426">https://arxiv.org/abs/2310.00426</a></li>
+<li id="ref10">Kong, J., et al. "HiFi-GAN: Generative Adversarial Networks for Efficient and High Fidelity Speech Synthesis." NeurIPS 2020. <a href="https://arxiv.org/abs/2010.05646">https://arxiv.org/abs/2010.05646</a></li>
+<li id="ref11">Lee, S., et al. "BigVGAN: A Universal Neural Vocoder with Large-Scale Training." / BigVGAN v2 (AMPBlock + Snake). <a href="https://arxiv.org/abs/2206.04658">https://arxiv.org/abs/2206.04658</a></li>
+<li id="ref12">Gemma Team, Google. "Gemma 3 Technical Report." arXiv:2503.19786. <a href="https://arxiv.org/abs/2503.19786">https://arxiv.org/abs/2503.19786</a></li>
+<li id="ref13">Chung, H., et al. "CFG++: Manifold-constrained Classifier Free Guidance for Diffusion Models." arXiv:2406.08070. <a href="https://arxiv.org/abs/2406.08070">https://arxiv.org/abs/2406.08070</a></li>
+<li id="ref14">HaCohen, Y., et al. "LTX-Video: Realtime Video Latent Diffusion." arXiv:2501.00103. <a href="https://arxiv.org/abs/2501.00103">https://arxiv.org/abs/2501.00103</a></li>
+<li id="ref15">Darcet, T., et al. "Vision Transformers Need Registers." (thinking tokens) arXiv:2309.16588. <a href="https://arxiv.org/abs/2309.16588">https://arxiv.org/abs/2309.16588</a></li>
+<li id="ref16">Liu, H., et al. "AudioLDM / AudioLDM 2: Text-to-Audio with Latent Diffusion." (音频 latent diffusion) arXiv:2301.12503 / arXiv:2309.01068. <a href="https://arxiv.org/abs/2301.12503">https://arxiv.org/abs/2301.12503</a></li>
+</ol>
+<h3>开源组件与文档</h3>
+<ol class="ref-list" start="17">
+<li id="ref17">Dao-AILab. "FlashAttention-3 / flash-attn." <a href="https://github.com/Dao-AILab/flash-attention">https://github.com/Dao-AILab/flash-attention</a></li>
+<li id="ref18">Lightricks. "ComfyUI-LTXVideo" 社区集成（ComfyUI）. <a href="https://github.com/Lightricks/ComfyUI-LTXVideo/">https://github.com/Lightricks/ComfyUI-LTXVideo/</a></li>
+<li id="ref19">Hugging Face. "accelerate"（device_map 多卡 Gemma 加载）. <a href="https://github.com/huggingface/accelerate">https://github.com/huggingface/accelerate</a></li>
+<li id="ref20">PyTorch. "torch.nn.attention.sdpa"（SDPA 后端）. <a href="https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html">https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html</a></li>
+<li id="ref21">NVIDIA. "NVIDIA H100 / H200 Tensor Core GPU Specifications"（bf16 稠密 TFLOPS、HBM 带宽）. <a href="https://www.nvidia.com/en-us/data-center/h100/">https://www.nvidia.com/en-us/data-center/h100/</a></li>
+<li id="ref22">NVIDIA. "NVIDIA A100 / GeForce RTX 4090 规格"（bf16 稠密 TFLOPS、显存与带宽）. <a href="https://www.nvidia.com/en-us/data-center/a100/">https://www.nvidia.com/en-us/data-center/a100/</a></li>
+</ol>
+
+</body>
+</html>

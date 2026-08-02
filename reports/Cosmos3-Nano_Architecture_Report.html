@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Cosmos3-Nano 架构分析报告（vllm-omni）</title>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', flowchart: { useMaxWidth: true } });
+</script>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; line-height: 1.75; margin: 0 auto; max-width: 1120px; padding: 24px; color: #1f2937; background: #fff; }
+  h1 { border-bottom: 3px solid #1668dc; padding-bottom: 8px; }
+  h2 { border-bottom: 1px solid #d1d5db; padding-bottom: 6px; margin-top: 2.2em; }
+  h3 { color: #1668dc; margin-top: 1.6em; }
+  h4 { margin-top: 1.3em; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.92em; }
+  th, td { border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #eef3fc; }
+  .diag-cap { font-size: 0.85em; color: #6b7280; text-align: center; margin: 8px 0 26px; }
+  .mermaid { text-align: center; }
+  code { background: #f3f4f6; padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
+  .ref-list li { margin-bottom: 6px; }
+  sup a { text-decoration: none; color: #1668dc; font-weight: 600; }
+  .note { font-size: 0.9em; color: #4b5563; background: #f9fafb; border-left: 3px solid #c5cbd2; padding: 8px 12px; margin: 12px 0; }
+  .toc { background: #f9fafb; border: 1px solid #e5e7eb; padding: 12px 20px; margin: 12px 0 28px; }
+  .toc a { text-decoration: none; color: #1668dc; }
+  .toc ul { margin: 4px 0; }
+</style>
+</head>
+<body>
+
+<h1>Cosmos3-Nano 架构分析报告</h1>
+<p><strong>MoT 16B</strong>（UND 文本骨干 ≈7.6B + GEN 扩散 ≈7.0B）· dim 4096 / 32 头 / 36 层 · latent 48ch / patch 2² · Wan2.2 系 VAE 空间 16× / 时间 4× · 720P@189f@24fps · <strong>核心变化</strong>：全模态生成（图像/视频/音频/动作）+ MoT 双塔 + 48ch 高压缩 VAE。</p>
+<p class="note">基于 <code>vllm-omni</code> 仓库 <code>vllm_omni/diffusion/models/cosmos3/</code> 逐行核算（transformer_cosmos3.py、pipeline_cosmos3.py、sound_tokenizer.py、audio_tokenizer/avae.py、action.py、transfer.py、utils.py），结合 HuggingFace 模型卡与 config<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref5">[5]</a></sup> 交叉验证。主算例：<strong>1280×720、189 帧、24fps 的 T2V</strong>。</p>
+<p class="note">离线打开本文件时 Mermaid 图不渲染（需联网加载 CDN），正文与表格仍可阅读。</p>
+
+<div class="toc">
+  <strong>目录</strong>
+  <ul>
+    <li><a href="#sec0">0. 模型介绍</a>
+      <ul><li><a href="#sec0-1">0.1 输入规格与序列长度</a></li></ul>
+    </li>
+    <li><a href="#sec1">1. 整体架构</a>
+      <ul>
+        <li><a href="#sec1-1">1.1 统一命名规格</a></li>
+        <li><a href="#sec1-2">1.2 全局规格表（模型家族）</a></li>
+        <li><a href="#sec1-3">1.3 Shape 核算表</a></li>
+      </ul>
+    </li>
+    <li><a href="#sec2">2. 关键模块</a>
+      <ul>
+        <li><a href="#sec2-1">2.1 Cosmos3VFMTransformer</a></li>
+        <li><a href="#sec2-2">2.2 Cosmos3GenDecoderLayer</a></li>
+        <li><a href="#sec2-3">2.3 Cosmos3LanguageModel</a></li>
+        <li><a href="#sec2-4">2.4 AutoencoderKLWan</a></li>
+        <li><a href="#sec2-5">2.5 Decoder + OobleckDecoder</a></li>
+      </ul>
+    </li>
+    <li><a href="#sec3">3. 推理优化</a>
+      <ul>
+        <li><a href="#sec3-1">3.1 计算量与计算强度</a></li>
+        <li><a href="#sec3-2">3.2 多卡并行</a></li>
+        <li><a href="#sec3-3">3.3 低精量化</a></li>
+        <li><a href="#sec3-4">3.4 显存优化</a></li>
+        <li><a href="#sec3-5">3.5 FA / 稀疏注意力</a></li>
+        <li><a href="#sec3-6">3.6 少步蒸馏</a></li>
+        <li><a href="#sec3-7">3.7 融合算子</a></li>
+        <li><a href="#sec3-8">3.8 其他（模型特色）</a></li>
+      </ul>
+    </li>
+    <li><a href="#sec4">4. 性能与加速数据</a>
+      <ul>
+        <li><a href="#sec4-1">4.1 性能数据表</a></li>
+        <li><a href="#sec4-2">4.2 加速效果表</a></li>
+      </ul>
+    </li>
+    <li><a href="#sec5">5. 参考文献</a></li>
+  </ul>
+</div>
+
+<h2 id="sec0">0. 模型介绍</h2>
+<p>Cosmos3-Nano 是 NVIDIA 于 2026 年 5 月发布的 Cosmos3 omnimodal 世界模型家族<sup><a href="#ref3">[3]</a></sup>的 16B 轻量版（另有 Super 64B、Edge、Policy-DROID 等<sup><a href="#ref1">[1]</a></sup>）。它可基于文本、图像、视频、动作轨迹的任意组合，生成图像、视频、同步音频与机器人动作，服务 Physical AI 的世界模拟与策略学习<sup><a href="#ref1">[1]</a></sup>。相比上一代 Cosmos-Predict 2.5：① 由"文本/图像→视频"升级为全模态生成，单管线覆盖 T2I/T2V/I2V/V2V/视频迁移/视频+音频/动作 forward·inverse dynamics·policy；② 采用 Mixture-of-Transformers 双塔——UND 理解塔（Qwen3-VL 风格因果文本骨干）+ GEN 生成塔（扩散交叉注意力去噪）；③ 引入 48 通道高压缩 VAE（空间 16×、时间 4×）与统一 3D mRoPE 位置编码<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref4">[4]</a></sup>。vllm-omni 以 <code>Cosmos3OmniDiffusersPipeline</code> 单管线按请求切换各模式<sup><a href="#ref6">[6]</a></sup>。</p>
+
+<h3 id="sec0-1">0.1 输入规格与序列长度（不计入 500 字）</h3>
+<table>
+  <tr><th>输入</th><th>shape（示例：720p / 189f / 7.875s 音频 / chunk 16）</th><th>序列长度 / 说明</th></tr>
+  <tr><td>视频潜变量（噪声）z_t</td><td>[B,Cz,F',H',W'] (1,48,48,45,80)</td><td>L = F'·hp·wp = 48×23×40 = 44160</td></tr>
+  <tr><td>文本 text_ids</td><td>[B,T] (1,512)，T ≤ 4096</td><td>UND 每层 K/V [B,T,Kv,D]</td></tr>
+  <tr><td>声音 sound_z（可选）</td><td>[B,Cs,Ts] (1,64,197)</td><td>Ts = ceil(round(7.875·48000)/1920) = 197</td></tr>
+  <tr><td>动作 action（可选）</td><td>[B,Ta,Da] (1,16,64)</td><td>Ta = action_chunk_size；前 raw_action_dim 列有效</td></tr>
+  <tr><td>控制 control（transfer）</td><td>[B,Cz,F',H',W'] (1,48,48,45,80)</td><td>每 hint 一个，排于视频 token 之前</td></tr>
+</table>
+
+<h2 id="sec1">1. 整体架构</h2>
+<p>Cosmos3-Nano 的扩散生成器是 <strong>MoT 双塔</strong>：<strong>UND（Understanding）塔</strong><code>Cosmos3LanguageModel</code> 是标准因果语言模型（Qwen3-VL 文本骨干），对文本 token 做因果自注意力并输出每层 K/V 供 GEN 交叉注意力使用；它不依赖去噪步进，因此每个生成请求只算一次并缓存 K/V<sup><a href="#ref6">[6]</a></sup>。<strong>GEN（Generation）塔</strong><code>gen_layers</code> 是 36 层扩散 Transformer，每一步对"视频潜变量 + 可选控制/动作/音频"流做全局注意力（Q 同时 attend <code>[K_und, K_gen]</code>），预测流匹配速度场 <code>v</code>。整体数据流见下图。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    subgraph VFM["Cosmos3VFMTransformer"]
+        direction TB
+        subgraph UND["Cosmos3LanguageModel"]
+            direction TB
+            TX["text_ids"] --> EMB["embed_tokens"]
+            EMB -->|"h: [B,T,C] (1,512,4096)"| UDL["und_layer ×36"]
+            UDL -->|"k_v: [L,B,T,Kv,D] (36,1,512,8,128)"| KVL["k_v_list"]
+        end
+        Z["z_t"] --> PATCH["patchify"]
+        PATCH -->|"x: [B,L,Cz·p²] (1,44160,192)"| PIN["proj_in"]
+        PIN -->|"x: [B,L,C] (1,44160,4096)"| GDL["gen_layers ×36"]
+        GDL --> NORM["RMSNorm"]
+        NORM --> POUT["proj_out"]
+        POUT -->|"x: [B,L,Cz·p²] (1,44160,192)"| UP["unpatchify"]
+        UP -->|"ε: [B,Cz,F',H',W'] (1,48,48,45,80)"| EPS["epsilon"]
+    end
+
+    KVL -.->|"k_v inject per layer"| GDL
+    T["timestep"] --> TE["time_embedder"]
+    TE -.->|"e: [B,C] (1,4096)"| GDL
+
+    EPS -->|"ε: [B,Cz,F',H',W'] (1,48,48,45,80)"| VDEC["AutoencoderKLWan"]
+    VDEC -->|"video: [C,F,H,W] (3,189,720,1280)"| VID["video"]
+    SZ["sound_z"] --> OOB["OobleckDecoder"]
+    OOB -->|"audio: [B,A,N] (1,2,378240)"| AUD["audio"]
+
+    class VFM,GDL,UDL core;
+    class UND,VDEC,OOB key;
+    class TX,EMB,KVL,Z,PATCH,PIN,NORM,POUT,UP,EPS,VID,AUD,T,TE,SZ aux;
+</div>
+<div class="diag-cap">图 1：Cosmos3-Nano 整体推理数据流（T2V 720p/189f）。Cosmos3VFMTransformer 容器内为 UND（Cosmos3LanguageModel）与 GEN（gen_layers ×36）双塔及 tokenizer 主脊；k_v 与时间条件虚线注入；AutoencoderKLWan 与 OobleckDecoder 为输出解码。音频/动作等更多条件见 §2.1 条件与调制（dtype 见规格表）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>patchify</td><td>(patch p) 2, (in) Cz 48, (out) Cz·p² 192</td><td>reshape/permute，无卷积权重；H' 45→pad 46，hp=23</td></tr>
+  <tr><td>gen_layers</td><td>(layers) 36, (hidden C) 4096, (heads N) 32, (kv heads) 8, (head_dim D) 128, (ffn) 12288</td><td>每层 cross_attn + GatedMLP</td></tr>
+  <tr><td>AutoencoderKLWan</td><td>(z_dim) 48, (spatial) 16×, (temporal) 4×</td><td>Wan2.2 系，latents_mean/std 反归一化；OobleckDecoder 解码音频</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>z_t / x / k_v</td><td>[1,48,48,45,80] 等</td><td>bf16（主计算）</td></tr>
+  <tr><td>e（时间嵌入）</td><td>[1,4096]</td><td>fp32（关键路径）</td></tr>
+  <tr><td>video（VAE 输出）</td><td>[3,189,720,1280]</td><td>fp32，clamp[-1,1]</td></tr>
+</table>
+
+<h3 id="sec1-1">1.1 统一命名规格</h3>
+<p>全文图中统一使用：<code>B</code>=batch=1，<code>C</code>=hidden=4096，<code>Cz</code>=潜变量通道=48，<code>L</code>=视频 token 序列长=44160，<code>T</code>=文本长（≤4096，示例 512），<code>N</code>=头数=32，<code>Kv</code>=KV 头数=8，<code>D</code>=head_dim=128，<code>F/F'</code>=像素/潜变量帧=189/48，<code>H,W/H',W'</code>=像素/潜变量高宽=720,1280/45,80，<code>p</code>=patch=2，<code>Ts</code>=音频潜变量帧=197，<code>Cs</code>=音频通道=64，<code>Ta</code>=动作帧=16，<code>Da</code>=动作维=64。边标注格式为 <code>name: [dims] (values)</code>，不写 dtype（dtype 一律见各图后规格表）。</p>
+
+<h3 id="sec1-2">1.2 全局规格表（模型家族）</h3>
+<table>
+  <tr><th>项目</th><th>Cosmos3-Nano</th><th>Cosmos3-Super</th><th>Cosmos3-Edge</th></tr>
+  <tr><td>参数量（官方）</td><td>16B</td><td>64B</td><td>—（轻量边缘模型）</td></tr>
+  <tr><td>hidden_size C</td><td>4096</td><td>5120</td><td>2048</td></tr>
+  <tr><td>层数（UND/GEN）</td><td>36</td><td>64</td><td>28</td></tr>
+  <tr><td>num_attention_heads / head_dim</td><td>32 / 128</td><td>64 / 128</td><td>16 / 128</td></tr>
+  <tr><td>num_key_value_heads</td><td>8</td><td>8</td><td>8</td></tr>
+  <tr><td>intermediate_size ffn</td><td>12288</td><td>25600</td><td>9216</td></tr>
+  <tr><td>latent_channel Cz / patch p</td><td>48 / 2</td><td>48 / 2</td><td>48 / 2</td></tr>
+  <tr><td>UND 骨干</td><td>Qwen3-VL（SiLU GatedMLP）</td><td>Qwen3-VL</td><td>Nemotron dense（ReLU² MLP）</td></tr>
+  <tr><td>qk_norm_for_text / for_diffusion</td><td>True / True</td><td>True / True</td><td>False / True（use_und_k_norm_for_gen）</td></tr>
+  <tr><td>vocab_size / rope_theta</td><td>151936 / 5e6</td><td>151936 / 5e6</td><td>131072 / 1e8</td></tr>
+  <tr><td>sound_gen / sound_dim</td><td>True / 64</td><td>True / 64</td><td>False / None</td></tr>
+  <tr><td>action_gen / action_dim / domains</td><td>True / 64 / 32</td><td>True / 64 / 32</td><td>True / 64 / 32</td></tr>
+  <tr><td>VAE（Wan2.2 系）z_dim / 压缩比</td><td>48 / 空间 16× · 时间 4×</td><td>同左</td><td>同左</td></tr>
+  <tr><td>T2V 默认（步数 / CFG / flow_shift）</td><td>35 / 6.0 / 10.0</td><td>35 / 6.0 / 10.0</td><td>35 / 5.0 / 3.0</td></tr>
+  <tr><td>T2I 默认（步数 / CFG / flow_shift）</td><td>50 / 7.0 / 3.0（区间 [400,1000]）</td><td>同左</td><td>同左</td></tr>
+</table>
+<p class="note">配置来源：<code>nvidia/Cosmos3-Nano / Cosmos3-Super / Cosmos3-Edge</code> 的 <code>transformer/config.json</code><sup><a href="#ref5">[5]</a></sup>；Edge 校验要求 backbone_type=cosmos3_edge_nemotron_dense、latent 48、patch 2、temporal_compression 4<sup><a href="#ref6">[6]</a></sup>。</p>
+
+<h3 id="sec1-3">1.3 Shape 核算表（Nano，B=1，T2V 720p/189f）</h3>
+<table>
+  <tr><th>阶段</th><th>shape</th><th>dtype</th><th>说明</th></tr>
+  <tr><td>潜变量噪声 z_t</td><td>[1,48,48,45,80]</td><td>bf16</td><td>F'=(189−1)//4+1=48，H'=720//16=45，W'=1280//16=80</td></tr>
+  <tr><td>patchify 后</td><td>[1,48,48,23,40] → [1,44160,192]</td><td>bf16</td><td>p=2，45→pad 46 → hp=23、wp=40；token 维 p²·Cz=192</td></tr>
+  <tr><td>GEN 输入</td><td>[1,44160,4096]</td><td>bf16</td><td>proj_in: 192→4096</td></tr>
+  <tr><td>模型输出 ε</td><td>[1,48,48,45,80]</td><td>bf16</td><td>proj_out + unpatchify + crop</td></tr>
+  <tr><td>文本</td><td>[1,512,4096]（K/V [36,1,512,8,128]）</td><td>bf16</td><td>UND 塔每层缓存，复用于全部去噪步与 CFG 分支</td></tr>
+  <tr><td>音频（7.875 s）</td><td>[1,64,197] → [1,197,64]</td><td>bf16</td><td>Ts=ceil(378000/1920)=197；latent_fps=25Hz</td></tr>
+  <tr><td>动作（chunk 16）</td><td>[1,16,64]</td><td>bf16</td><td>DomainAwareLinear 投影到 [1,16,4096]</td></tr>
+  <tr><td>VAE 解码输出</td><td>[3,189,720,1280]</td><td>fp32</td><td>反归一化 + clamp[-1,1]</td></tr>
+</table>
+<p class="note">token 数公式 L = ((F−1)//4+1)·ceil(H/16/p)·ceil(W/16/p) = 48×23×40 = 44160；GEN 序列长须能被 Ulysses 度数整除（含音频时对音频帧补齐）<sup><a href="#ref6">[6]</a></sup>。混合精度：bf16 主计算，fp32 关键路径为时间嵌入、RMSNorm 统计、VAE 编解码，见 §3.3。</p>
+
+<h2 id="sec2">2. 关键模块</h2>
+<p>按模块重要性展开，各子章节以整体架构图（图1）中的模块命名，一一对应：<code>Cosmos3VFMTransformer</code>（生成主干）→ <code>Cosmos3GenDecoderLayer</code>（gen_layers ×36 核心解码层）→ <code>Cosmos3LanguageModel</code>（UND 文本条件编码器）→ <code>AutoencoderKLWan</code>（VAE 编码器）→ <code>AutoencoderKLWan Decoder + OobleckDecoder</code>（VAE 解码器 + 音频）。系列差异就地说明。</p>
+
+<h3 id="sec2-1">2.1 Cosmos3VFMTransformer（MoT 生成主干总览）</h3>
+<p><code>Cosmos3VFMTransformer</code> 是 MoT 主干：UND 塔 <code>Cosmos3LanguageModel</code>（因果文本 LM，§2.3）与 GEN 塔 <code>gen_layers</code>（36 层 <code>Cosmos3GenDecoderLayer</code>，§2.2）在结构上串联；GEN 塔 = <code>proj_in</code> → <code>gen_layers ×36</code> → <code>norm_moe_gen</code>（RMSNorm）→ <code>proj_out</code>。每个 <code>Cosmos3GenDecoderLayer</code> 是"交叉注意力 + GatedMLP"的 pre-norm 残差结构；交叉注意力让视觉 Q 同时 attend 到文本 K/V（来自 UND）与自身视觉 K/V，实现 MoT 的两路联合注意力<sup><a href="#ref6">[6]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    Z["z_t"] --> PATCH["patchify"]
+    PATCH -->|"x: [B,L,Cz·p²] (1,44160,192)"| PIN["proj_in"]
+    PIN -->|"x: [B,L,C] (1,44160,4096)"| GEN["gen_layers ×36"]
+    GEN --> NORM["RMSNorm"]
+    NORM --> POUT["proj_out"]
+    POUT -->|"x: [B,L,Cz·p²] (1,44160,192)"| UP["unpatchify"]
+    UP -->|"ε: [B,Cz,F',H',W'] (1,48,48,45,80)"| EPS["epsilon"]
+
+    LM["language_model"] -.->|"k_v: [L,B,T,Kv,D] (36,1,512,8,128)"| GEN
+    TE["time_embedder"] -.->|"e: [B,C] (1,4096)"| GEN
+    SD["sound_tokens"] --> SA["audio_proj_in"]
+    SA -.->|"h_s: [B,Ts,C] (1,197,4096)"| GEN
+    AD["action_tokens"] --> AA["action_proj_in"]
+    AA -.->|"h_a: [B,Ta,C] (1,16,4096)"| GEN
+
+    class GEN core;
+    class PATCH,PIN,POUT,UP,LM,SA,AA key;
+    class Z,NORM,EPS,TE,SD,AD aux;
+</div>
+<div class="diag-cap">图 2：GEN 生成塔数据流。时间嵌入不进块内做 AdaLN 调制，而是在进 GEN 前按 noisy token 逐 token 相加；音频/动作投影为旁路（dtype 见规格表）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>gen_layers</td><td>(layers) 36, (hidden) 4096, (heads) 32, (kv) 8, (head_dim) 128, (ffn) 12288</td><td>cross_attn + GatedMLP，pre-norm 残差</td></tr>
+  <tr><td>time_embedder</td><td>(freq) 256 → (hidden) 4096</td><td>sin 嵌入 → Linear → SiLU → Linear；表达式 e=MLP(sin/cos(t·0.001))</td></tr>
+  <tr><td>audio_proj_in</td><td>(in) 64 → (out) 4096</td><td>Linear + audio_modality_embed</td></tr>
+  <tr><td>action_proj_in</td><td>(in) 64 → (out) 4096, (domains) 32</td><td>DomainAwareLinear（按 domain_id 索引权重，bmm 投影）</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x</td><td>[1,44160,4096]</td><td>bf16</td></tr>
+  <tr><td>e</td><td>[1,4096]</td><td>fp32（禁用 autocast 计算后 cast 回 bf16）</td></tr>
+  <tr><td>k_v</td><td>[36,1,512,8,128]</td><td>bf16</td></tr>
+</table>
+
+<h4>patchify / head（proj_in / proj_out / unpatchify）</h4>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    Z["z_t"] -->|"[B,Cz,F',H',W'] (1,48,48,45,80)"| PAD["pad_reshape"]
+    PAD -->|"x: [B,L,Cz·p²] (1,44160,192)"| PIN["proj_in"]
+    PIN -->|"x: [B,L,C] (1,44160,4096)"| GEN["gen_layers ×36"]
+    GEN -->|"x: [B,L,C] (1,44160,4096)"| POUT["proj_out"]
+    POUT -->|"x: [B,L,Cz·p²] (1,44160,192)"| CROP["reshape_crop"]
+    CROP -->|"ε: [B,Cz,F',H',W'] (1,48,48,45,80)"| EPS["epsilon"]
+
+    class PIN,POUT key;
+    class Z,PAD,GEN,CROP,EPS aux;
+</div>
+<div class="diag-cap">图 3：patchify / head（unpatchify）与 proj_in/proj_out。patchify 用纯 reshape/permute（无卷积权重），H'/W' 不足 p 倍数时先 pad、输出后 crop（dtype 见规格表）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>patchify</td><td>(patch) 2, (in) 48, (out) 192</td><td>[B,Cz,t,h,w]→[B,t·hp·wp, p²·Cz]；45→46 pad</td></tr>
+  <tr><td>proj_in / proj_out</td><td>(in) 192→(out) 4096 / 反向</td><td>纯 Linear，不做 TP 切分、不量化（权重小）</td></tr>
+  <tr><td>unpatchify</td><td>(patch) 2</td><td>[B,t·hp·wp,192]→[B,Cz,t,h,w]，crop 回 45×80</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x（token 序列）</td><td>[1,44160,192]</td><td>bf16</td></tr>
+  <tr><td>z_t / ε</td><td>[1,48,48,45,80]</td><td>bf16</td></tr>
+</table>
+
+<h4>条件与调制（时间 / mRoPE / 多模态 token）</h4>
+<ul>
+  <li><strong>时间嵌入</strong>：<code>TimestepEmbedder</code> = 正弦(256) → Linear(→4096) → SiLU → Linear(→4096)，<strong>全 FP32</strong>；输入为 t·timestep_scale（0.001，把 [0,1000] 归一化）<sup><a href="#ref6">[6]</a></sup>。嵌入加在 <em>noisy</em> token 上：I2V/V2V/action 用 noisy_frame_mask / action_noisy_mask 屏蔽干净条件帧。</li>
+  <li><strong>统一 3D mRoPE</strong>：文本/视觉/声音/动作统一生成 [3,B,S] 位置 id，interleaved 重组后经 Qwen3VLTextRotaryEmbedding（θ=5e6，section [24,20,20]）得 cos/sin。文本从 0 计，媒体时间坐标加 temporal_modality_margin=15000；视觉按 fps/temporal_compression 调制，声音以 25Hz、动作以 action_fps 前进<sup><a href="#ref6">[6]</a></sup>。</li>
+  <li><strong>多模态 token 拼接顺序</strong>：hidden_gen = cat([*control, video, action?, sound?])，即"控制→视频→动作→声音"；控制/动作/声音不能互相组合（动作与声音互斥）<sup><a href="#ref6">[6]</a></sup>。</li>
+  <li><strong>动作</strong>：action_proj_in/out 为 DomainAwareLinear（按 embodiment domain_id 索引的权重矩阵，32 域）；输出只取前 raw_action_dim 列。</li>
+  <li><strong>音频</strong>：audio_proj_in/out（Linear 64↔4096）+ 可学习 audio_modality_embed。</li>
+</ul>
+
+<h4>系列差异（Nano / Super / Edge）</h4>
+<ul>
+  <li><strong>规模</strong>：Nano 36 层×4096（16B）；Super 64 层×5120（64B）。两者 UND/GEN 完全同构（Qwen3-VL + SiLU GatedMLP），共享 48ch VAE、mRoPE、声音/动作模块。</li>
+  <li><strong>Edge</strong>：UND 换 Nemotron dense 骨干（qk_norm_for_text=False，MLP 为 ReLU(x)² 的 Cosmos3Relu2MLP）；GEN 交叉注意力若开 QK-Norm，UND 侧用 k_norm_und_for_gen 单独对 K 做 norm 再 RoPE；不支持声音；默认 480×832、T2V CFG 5.0、flow_shift 3.0<sup><a href="#ref6">[6]</a></sup>。</li>
+</ul>
+
+<h3 id="sec2-2">2.2 Cosmos3GenDecoderLayer（gen_layers ×36 核心解码层）</h3>
+<p><code>gen_layers</code> 为 36 层 <code>Cosmos3GenDecoderLayer</code> 组成的 ModuleList（图中 ×36）。单层为 pre-norm 残差结构：input_layernorm（RMSNorm）→ cross_attn（Q 同时 attend [K_und, K_gen]）→ 残差 → post_attention_layernorm → GatedMLP → 残差。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] --> LN1["input_layernorm"]
+    LN1 -->|"x: [B,L,C] (1,44160,4096)"| CA["cross_attn"]
+    X --> R1["add"]
+    CA -->|"x: [B,L,C] (1,44160,4096)"| R1
+    R1 --> LN2["post_attention_layernorm"]
+    LN2 -->|"x: [B,L,C] (1,44160,4096)"| MLP["GatedMLP"]
+    R1 --> R2["add"]
+    MLP -->|"x: [B,L,C] (1,44160,4096)"| R2
+    R2 --> Y["x_out"]
+
+    KV["k_v_und"] -.->|"k_und/v_und: [B,T,Kv,D] (1,512,8,128)"| CA
+    class CA,MLP core;
+    class LN1,LN2,R1,R2,KV,X,Y aux;
+</div>
+<div class="diag-cap">图 4：Cosmos3GenDecoderLayer（pre-norm 残差，交叉注意力 + GatedMLP）。UND K/V 每层独立注入（dtype 见规格表）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>cross_attn</td><td>(in/out) 4096, (kv_dim) 1024</td><td>Q→[K_und, K_gen]，全局非因果</td></tr>
+  <tr><td>GatedMLP</td><td>(in) 4096 → (ffn) 12288 → (out) 4096</td><td>SiLU(gate·up)·down，gate/up/down 三个 Linear</td></tr>
+  <tr><td>input/post_attention_layernorm</td><td>(eps) 1e-6</td><td>RMSNorm，FP32 native</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x（层间）</td><td>[1,44160,4096]</td><td>bf16</td></tr>
+  <tr><td>RMSNorm 统计</td><td>—</td><td>fp32（forward_native）</td></tr>
+</table>
+
+<h4>交叉注意力内部（Cosmos3CrossAttention）</h4>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    H["x"] --> Q["to_q"]
+    H --> K["to_k"]
+    H --> V["to_v"]
+    Q -->|"q: [B,L,N,D] (1,44160,32,128)"| QN["qk_norm"]
+    K -->|"k: [B,L,Kv,D] (1,44160,8,128)"| KN["qk_norm"]
+    V -->|"v: [B,L,Kv,D] (1,44160,8,128)"| VC["v"]
+    QN --> QR["mrope"]
+    KN --> KR["mrope"]
+    QR -->|"q: [B,L,N,D] (1,44160,32,128)"| FA["flash_attention"]
+    KR -->|"k: [B,L,Kv,D] (1,44160,8,128)"| FA
+    VC -->|"v: [B,L,Kv,D] (1,44160,8,128)"| FA
+    KU["k_und"] -.->|"[B,T,Kv,D] (1,512,8,128)"| FA
+    KV["v_und"] -.->|"[B,T,Kv,D] (1,512,8,128)"| FA
+    FA -->|"o: [B,L,N,D] (1,44160,32,128)"| O["to_out"]
+    O -->|"x: [B,L,C] (1,44160,4096)"| OUT["x_out"]
+
+    class Q,K,V,O,FA core;
+    class H,OUT,VC aux;
+    class QN,KN,QR,KR,KU,KV aux;
+</div>
+<div class="diag-cap">图 5：Cosmos3CrossAttention 内部。QK-Norm + Qwen3 风格 mRoPE + 两路联合注意力；非 SP 路径显式 cat([k_und,k])，SP（Ulysses）路径经 joint_key/value 交给框架做 head 切片 + all-to-all（dtype 见规格表）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>to_q / to_k / to_v / to_out</td><td>(q) 4096→4096, (k,v) 4096→1024, (o) 4096→4096</td><td>Column/RowParallelLinear（TP 可切）</td></tr>
+  <tr><td>qk_norm</td><td>(head_dim) 128</td><td>逐头 RMSNorm，FP32 native</td></tr>
+  <tr><td>mrope</td><td>(theta) 5e6, (section) [24,20,20]</td><td>interleaved [T0,H0,W0,…]；T/H/W 各占 48/40/40 维</td></tr>
+  <tr><td>flash_attention</td><td>(scale) 1/√128, (causal) false</td><td>FA 已融合 QKᵀ+softmax+·V</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>q/k/v/o</td><td>[1,44160,32/8,128]</td><td>bf16</td></tr>
+  <tr><td>QK-Norm 统计</td><td>—</td><td>fp32</td></tr>
+</table>
+
+<h3 id="sec2-3">2.3 Cosmos3LanguageModel（UND 文本条件编码器）</h3>
+<p>UND 塔 <code>Cosmos3LanguageModel</code>：词嵌入（vocab 151936→4096）→ 36 层 <code>Cosmos3UndDecoderLayer</code>（因果自注意力 + GatedMLP，Qwen3-VL 文本骨干）→ 输出每层 (K,V)。推理时只跑一次、缓存，跨所有去噪步复用；右 padding 时按 max_real_len 裁剪 K/V<sup><a href="#ref6">[6]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    ID["text_ids"] --> EMB["embed_tokens"]
+    EMB -->|"h: [B,T,C] (1,512,4096)"| L["und_layer ×36"]
+    L -->|"h: [B,T,C] (1,512,4096)"| LST["k_v_list"]
+    L -.->|"k/v: [B,T,Kv,D] (1,512,8,128)"| LST
+
+    ROT["RoPE"] -.->|"cos/sin: [B,T,1,D]"| L
+    class L core;
+    class EMB key;
+    class ID,LST,ROT aux;
+</div>
+<div class="diag-cap">图 6：UND 塔（文本条件编码器，Qwen3-VL 因果骨干）。每层 K/V 供 GEN 交叉注意力复用（dtype 见规格表）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>embed_tokens</td><td>(vocab) 151936 → (hidden) 4096</td><td>nn.Embedding</td></tr>
+  <tr><td>und_layer</td><td>(layers) 36, (hidden) 4096, (heads) 32, (kv) 8, (head_dim) 128, (ffn) 12288</td><td>causal self_attn + GatedMLP，pre-norm</td></tr>
+  <tr><td>RoPE（rotary_emb）</td><td>(theta) 5e6, (mrope_section) [24,20,20]</td><td>Qwen3VL 风格 interleaved mRoPE</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>h</td><td>[1,512,4096]</td><td>bf16</td></tr>
+  <tr><td>text_ids</td><td>[1,512]</td><td>int64</td></tr>
+</table>
+
+<h4>und_layer ×36（Cosmos3UndDecoderLayer）</h4>
+<p>UND 塔的 36 层 <code>Cosmos3UndDecoderLayer</code>：因果自注意力 + GatedMLP 的 pre-norm 残差结构；每层输出 (K,V) 供 GEN 交叉注意力（图5 的 cross_attn）逐层注入。与 GEN 解码层（图4）的区别：UND 为因果 self-attn（文本 causal mask），无 cross-attn。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] --> LN1["input_layernorm"]
+    LN1 -->|"x: [B,T,C] (1,512,4096)"| SA["self_attn"]
+    X --> R1["add"]
+    SA -->|"x: [B,T,C] (1,512,4096)"| R1
+    R1 --> LN2["post_attention_layernorm"]
+    LN2 -->|"x: [B,T,C] (1,512,4096)"| MLP["GatedMLP"]
+    R1 --> R2["add"]
+    MLP -->|"x: [B,T,C] (1,512,4096)"| R2
+    R2 --> Y["x_out"]
+
+    SA -.->|"k/v: [B,T,Kv,D] (1,512,8,128)"| KV["k_v"]
+    ROT["RoPE"] -.->|"cos/sin: [B,T,1,D]"| SA
+    class SA,MLP core;
+    class LN1,LN2,R1,R2,X,Y,KV,ROT aux;
+</div>
+<div class="diag-cap">图 7：Cosmos3UndDecoderLayer（因果自注意力 + GatedMLP，pre-norm 残差）。每层输出 K/V 供 GEN 交叉注意力复用（dtype 见规格表）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>self_attn</td><td>(heads) 32, (kv) 8, (head_dim) 128, (causal) true</td><td>QK-Norm + mRoPE + FlashAttention（causal）；每层输出 (K,V) 供 GEN</td></tr>
+  <tr><td>GatedMLP</td><td>(in) 4096 → (ffn) 12288 → (out) 4096</td><td>SiLU(gate·up)·down，gate/up/down 三个 Linear</td></tr>
+  <tr><td>input/post_attention_layernorm</td><td>(eps) 1e-6</td><td>RMSNorm，FP32 native</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x</td><td>[1,512,4096]</td><td>bf16</td></tr>
+  <tr><td>k/v</td><td>[1,512,8,128]</td><td>bf16</td></tr>
+</table>
+
+<h3 id="sec2-4">2.4 AutoencoderKLWan（VAE 编码器）</h3>
+<p>VAE 为 diffusers <code>AutoencoderKLWan</code>（z_dim 提升到 48，in/out_channels=12）：像素 [1,3,T,H,W] 先按 patch_size=2 切块成 12 通道（3×2×2），再经 4 级 2D 下采样（dim_mult [1,2,4,4]，base_dim 160，2 个 res block）与 3 级时间下采样，总压缩 空间 16×、时间 4×。编码输出 latent_dist.mode() 后用 latents_mean/std 归一化。vllm-omni 对其封装分布式 tile 执行与空间分片解码<sup><a href="#ref6">[6]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    V["video"] -->|"[C,F,H,W] (3,189,720,1280)"| PF["patchify_2x2"]
+    PF -->|"[12,F,H,W] channels"| ENC["encoder"]
+    ENC -->|"z: [B,Cz,F',H',W'] (1,48,48,45,80)"| Q["quant_conv"]
+    Q -->|"mode: [1,48,48,45,80]"| N["normalize"]
+    N -->|"z_n: [B,Cz,F',H',W'] (1,48,48,45,80)"| Z["z_t"]
+
+    class ENC,PF,Q key;
+    class V,N,Z aux;
+</div>
+<div class="diag-cap">图 8：VAE 编码器（I2V/V2V 条件帧/视频编码路径）。输出 z 用 latents_mean/std 归一化（dtype 见规格表）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>encoder</td><td>(base_dim) 160, (dim_mult) [1,2,4,4], (res_blocks) 2, (temporal_down) [F,T,T]</td><td>空间 8× + patch 2× = 16×；时间 4×</td></tr>
+  <tr><td>quant_conv</td><td>(z_dim) 48</td><td>输出 latent_dist.mode()</td></tr>
+  <tr><td>normalize</td><td>(mean/std) 48 通道向量</td><td>(z − mean)/std</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>video</td><td>[3,189,720,1280]</td><td>fp32（[-1,1]）</td></tr>
+  <tr><td>z_t</td><td>[1,48,48,45,80]</td><td>bf16（编码输出 cast）</td></tr>
+</table>
+
+<h3 id="sec2-5">2.5 AutoencoderKLWan Decoder + OobleckDecoder（VAE 解码器 + 音频）</h3>
+<p>解码前反归一化 latents×std+mean，输出 [3,F,H,W] fp32、clamp[-1,1]。分布式 VAE 支持按帧流式解码：解码器因果卷积经 feat_cache 跨帧传递中间特征，避免整段视频一次性 materialize；transfer 路径按 chunk（默认 93 帧/块）逐块去噪+解码，重叠条件帧裁剪<sup><a href="#ref6">[6]</a></sup>。音频由独立 AVAE（解码-only）解码。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    Z["z_t"] -->|"[B,Cz,F',H',W'] (1,48,48,45,80)"| DN["denormalize"]
+    DN --> PQC["post_quant_conv"]
+    PQC -->|"z: [B,Cz,F',H',W'] (1,48,48,45,80)"| DEC["decoder"]
+    DEC -->|"video: [C,F,H,W] (3,189,720,1280)"| O["video"]
+
+    SZ["sound_z"] -->|"[B,Cs,Ts] (1,64,197)"| OO["OobleckDecoder"]
+    OO -->|"audio: [B,A,N] (1,2,378240)"| AO["audio"]
+
+    class DEC,OO key;
+    class DN,PQC key;
+    class Z,SZ,O,AO aux;
+</div>
+<div class="diag-cap">图 9：VAE 解码器 + 音频 AVAE 解码器（dtype 见规格表）。音频 1920× 上采样后截断/补零到目标采样数。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>decoder</td><td>(decoder_base_dim) 256, (dim_mult) [1,2,4,4]</td><td>时间/空间上采样镜像编码器；feat_cache 流式</td></tr>
+  <tr><td>OobleckDecoder</td><td>(dec_dim) 320, (mults) [1,2,4,8,16], (strides) [8,6,5,4,2], (hop) 1920</td><td>conv1 → 5×Snake+ConvTranspose1d → conv2</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>video</td><td>[3,189,720,1280]</td><td>fp32，clamp[-1,1]</td></tr>
+  <tr><td>audio</td><td>[1,2,378240]</td><td>tokenizer dtype（bf16），detach().cpu()</td></tr>
+</table>
+
+<h2 id="sec3">3. 推理优化</h2>
+
+<h3 id="sec3-1">3.1 计算量与计算强度</h3>
+<p>以 T2V 720p/189f（S=44160，C=4096，N=32，D=128，Kv=8，kv_dim=1024，ffn=12288，文本 T≈512）估算单个 GEN 层的 FLOPs（B=1）：</p>
+<table>
+  <tr><th>组件</th><th>公式</th><th>FLOPs/层</th><th>占比</th></tr>
+  <tr><td>Q/K/V+O 投影</td><td>2SC²·2 + 2SC·kv_dim·2 = 4SC² + 4SC·kv_dim</td><td>≈3.7e12</td><td>~7.5%</td></tr>
+  <tr><td>注意力 QKᵀ+·V（跨 [K_und,K_gen]，S_a≈S+T）</td><td>4N·S_a·S·D</td><td>≈3.23e13</td><td>~66%</td></tr>
+  <tr><td>GatedMLP（gate/up/down 三 GEMM）</td><td>6SC·ffn</td><td>≈1.33e13</td><td>~27%</td></tr>
+  <tr><td>norm / RoPE / QK-Norm / SiLU</td><td>≈2SC 每项</td><td>≈2e12</td><td>~4%</td></tr>
+  <tr><td><strong>合计/层</strong></td><td>—</td><td><strong>≈4.9e13</strong></td><td>—</td></tr>
+</table>
+<p class="note">每前向（36 层）≈ 1.8 PFLOPs；一次 35 步 + CFG×2（guidance 6.0）≈ 70 次前向 ≈ 0.12 EFLOPs（UND 文本塔 T=512，单次 <0.01 PFLOPs，可忽略）。<strong>计算强度</strong>：GEMM 权重复用 ≈ 2S FLOPs/byte（bf16）≈ 8.8e4，远超 H100 类机器平衡（~295）→ 判定为<strong>计算受限</strong>，优化重点在降 FLOPs（FP8、序列并行缩小每 rank 的 S² 注意力、步蒸馏），而非带宽。</p>
+
+<h3 id="sec3-2">3.2 多卡并行</h3>
+<ul>
+  <li><strong>序列并行（Ulysses）</strong>：GEN 塔经 <code>_sp_plan</code> 在 gen_sp_prepare 处按 seq 维切分（hidden 与 RoPE 一起切），gen_sp_gather 回收；框架 Attention 做 head↔序列 all-to-all。UND K/V 每 rank 复制、经 joint_key/value 注入，SP 路径用零长度 joint_query 满足 Ulysses 契约。GEN 序列总长须能被 ulysses_degree 整除（含音频时对音频帧补齐）<sup><a href="#ref6">[6]</a></sup>。</li>
+  <li><strong>张量并行</strong>：所有 QKV/O、MLP 投影均为 Column/RowParallelLinear；--tensor-parallel-size 支持。</li>
+  <li><strong>权重切分（FSDP/HSDP）</strong>：gen_layers / language_model.layers 按块切分；time_embedder 排除在根级 FSDP 平铺之外以防 fp32 upcast 被回退<sup><a href="#ref6">[6]</a></sup>。</li>
+  <li><strong>CFG-Parallel</strong>：CFGParallelMixin 让每 rank 各跑一个 CFG 分支，KV 缓存 rank 本地化。</li>
+</ul>
+<p class="note"><strong>通信量估算</strong>（每前向，近似；c=2 B/elem）：参数量 UND≈7.6B、GEN≈7.0B。FSDP（GEN 权重 all-gather）≈ P·c ≈ 14 GB；TP 每层 2 次 all-reduce ≈ 2·B·S·H·c ≈ 724 MB → 36 层 ≈ 26 GB；Ulysses 每层 all-to-all ≈ 2·B·S·H·c ≈ 724 MB → ≈ 26 GB，但每 rank 注意力降到 O((S/R)²)、激活 /R。<strong>选型</strong>：长序列（视频）→ SP（计算/通信比 ∝ S）；超大模型小 batch → FSDP；时延敏感中等模型 → TP。NVLink ~450–900 GB/s（H100 级），通信可与计算重叠。</p>
+
+<h3 id="sec3-3">3.3 低精量化</h3>
+<ul>
+  <li>主计算 bf16（od_config.dtype）；官方仅测试 BF16，FP4/FP8/FP16 非官方支持<sup><a href="#ref1">[1]</a></sup>。</li>
+  <li>fp32 关键路径：时间嵌入（禁用 autocast 计算后 cast 回 bf16）；time_embedder 参数强制 fp32（post_load_weights）；RMSNorm 全部走 FP32 native 实现（IR 优先级强制 rms_norm=native）；VAE 编解码处 autocast 上下文；最终 clamp 在 fp32<sup><a href="#ref6">[6]</a></sup>。</li>
+  <li>vllm-omni 支持 --quantization fp8（在线、免校准）把 720p 峰值显存从 ~50GB 降到 ~36GB；NPU 不支持 fp8/layerwise offload<sup><a href="#ref6">[6]</a></sup>。</li>
+</ul>
+
+<h3 id="sec3-4">3.4 显存优化</h3>
+<table>
+  <tr><th>场景</th><th>模型</th><th>精度</th><th>权重</th><th>激活峰值</th><th>合计参考</th></tr>
+  <tr><td>单卡无 offload（720p）</td><td>14.6B</td><td>bf16</td><td>≈29 GB</td><td>≈4 GB（FFN 中间 2.2 GB/层）</td><td>≈35–40 GB（官方实测峰值 ≈46 GiB）</td></tr>
+  <tr><td>单卡 + FP8</td><td>14.6B</td><td>fp8</td><td>≈15 GB</td><td>≈3 GB</td><td>≈25–30 GB（官方实测 ≈36 GB）</td></tr>
+  <tr><td>多卡 FSDP (R=8)</td><td>14.6B</td><td>bf16</td><td>≈29/8 GB</td><td>≈4 GB</td><td>≈8–10 GB/卡</td></tr>
+  <tr><td>单卡 layerwise offload</td><td>14.6B</td><td>bf16</td><td>小显存驻留</td><td>—</td><td>小显存卡可跑（NPU 不支持）</td></tr>
+</table>
+<p class="note">估算：FFN 中间激活 2·S·ffn·c = 2·44160·12288·2 ≈ 2.17 GB/层；注意力（FA，无 S² 分数）≈ 4·S·H·c ≈ 1.45 GB。FlashAttention 消除 S²：否则 36 层 × 44160² × 2B ≈ 140 TB，不可行。UND K/V 缓存仅 36·T·kv_dim·c ≈ 38 MB（文本小）。此外：UND KV 一次性缓存；reasoner/generator 组件级互斥 CPU offload（_offload_context）；cache-dit 只包装 gen_layers 并在顺序 CFG 下保持成对前向；调度器状态放 CPU；T2I 多图逐样本重跑<sup><a href="#ref6">[6]</a></sup>。</p>
+
+<h3 id="sec3-5">3.5 FA / 稀疏注意力</h3>
+<ul>
+  <li>框架 Attention 层（FlashAttention 后端），softmax_scale=1/√128；视觉注意力为全局非因果（video_temporal_causal=false），不支持局部窗口稀疏。</li>
+  <li>Ulysses 联合注意力：SP 下 UND K/V 与 GEN K/V 经 all-to-all 使每 query 看到完整上下文；非 SP 下显式 cat([k_und, k])。</li>
+  <li>序列稀疏性来自长度约束：视频 token 数、音频帧按 ulysses_degree 对齐（序列并行需求，非注意力稀疏）。</li>
+</ul>
+
+<h3 id="sec3-6">3.6 少步蒸馏</h3>
+<ul>
+  <li><strong>官方多步求解器</strong>：普通 checkpoint 用 FlowUniPCMultistepScheduler（UniPC order-2 / bh2，num_train_timesteps=1000，sigma_max=200、sigma_min=0.147，flow 预测）。步进：x0 = x − σ·v，再按 UniPC B_h 更新（带 shift 的 exponential sigma 调度）<sup><a href="#ref6">[6]</a></sup>。</li>
+  <li><strong>蒸馏模型</strong>：若 scheduler 为 FlowMatchEulerDiscreteScheduler 且固定 t_list，则走 SDE 随机采样 Euler 蒸馏路径（is_distilled_model=True，CFG 固定 1.0）<sup><a href="#ref6">[6]</a></sup>。</li>
+  <li>RoboLab policy 路径用 4 步、CFG 3.0、shift 5.0；T2V 默认 35 步，T2I 50 步。</li>
+</ul>
+
+<h3 id="sec3-7">3.7 融合算子（GEN 块）</h3>
+<p>GEN 解码层算子分类（输入/输出 shape 见 §2.1）：</p>
+<table>
+  <tr><th>算子</th><th>类型</th><th>输入 shape</th><th>输出 shape</th><th>瓶颈</th></tr>
+  <tr><td>input/post_attention_layernorm</td><td>向量（逐行归约+缩放）</td><td>[B,L,C]</td><td>[B,L,C]</td><td>带宽</td></tr>
+  <tr><td>to_q/to_k/to_v/to_out</td><td>矩阵 GEMM</td><td>[B,L,C]×[C,C/1024]</td><td>[B,L,C/1024]</td><td>算力</td></tr>
+  <tr><td>QK-Norm</td><td>向量</td><td>[B,L,N/Kv,D]</td><td>同左</td><td>带宽</td></tr>
+  <tr><td>mRoPE</td><td>向量（逐元素旋转）</td><td>[B,L,N/Kv,D]</td><td>同左</td><td>带宽</td></tr>
+  <tr><td>flash_attention</td><td>已融合矩阵（QKᵀ+softmax+·V）</td><td>q/k/v [B,L,N/Kv,D]</td><td>[B,L,N,D]</td><td>算力/带宽</td></tr>
+  <tr><td>残差 add</td><td>向量</td><td>[B,L,C]</td><td>[B,L,C]</td><td>带宽</td></tr>
+  <tr><td>gate/up/down_proj</td><td>矩阵 GEMM</td><td>[B,L,C]×[C,12288]/反向</td><td>[B,L,12288/C]</td><td>算力</td></tr>
+  <tr><td>SiLU + mul（门控）</td><td>向量</td><td>[B,L,12288]</td><td>[B,L,12288]</td><td>带宽</td></tr>
+</table>
+<p>每层 GEMM 数 ≈ 7（cross-attn q/k/v/o + GatedMLP gate/up/down），向量算子 ≈ 10（2 RMSNorm + 2 QK-Norm + 2 RoPE + SiLU + mul + 2 residual）。在 S=44160、C=4096（bf16）下一次向量遍读 ≈ 1.45 GB HBM 流量，多次展开累积可观。</p>
+<table>
+  <tr><th>融合建议</th><th>节省</th><th>状态</th></tr>
+  <tr><td>QKV 单 GEMM：cat q/k/v 权重为 [C, 6144]</td><td>少 2 次 kernel 启动</td><td>需自定义 kernel（cuBLASLt/CUTLASS）</td></tr>
+  <tr><td>GEMM+epilogue：Linear+SiLU（gate/up）、Linear+residual</td><td>消除向量 HBM 往返</td><td>cuBLASLt/Inductor</td></tr>
+  <tr><td>向量链融合：RMSNorm→QK-Norm→RoPE、residual→next norm</td><td>多次逐元素合并为 1 次</td><td>Inductor/手写</td></tr>
+  <tr><td>FlashAttention 已融合 QKᵀ+softmax+·V</td><td>消除 S² 分数物化</td><td>框架已提供</td></tr>
+  <tr><td>交叉注意力文本 K/V 缓存（UND 每请求一次）</td><td>省 35 步 × CFG 分支重算</td><td><strong>官方代码已实现</strong></td></tr>
+</table>
+<p class="note">结论：FlashAttention 与文本 K/V 缓存框架/官方已提供；QKV 单 GEMM、epilogue 融合需自定义 kernel；融合对内存受限的向量段收益最大。</p>
+
+<h3 id="sec3-8">3.8 其他（模型特色）</h3>
+<ul>
+  <li><strong>MoT 双塔 + 跨模态注意力</strong>：单模型统一处理文本/图像/视频/音频/动作，GEN 一个序列内拼接多模态 token（action+sound、control+其它互斥）<sup><a href="#ref6">[6]</a></sup>。</li>
+  <li><strong>48 通道高压缩 VAE</strong>：空间 16×、时间 4×，token 密度高，token 数相对显存友好。</li>
+  <li><strong>guardrails（默认开）</strong>：gated 的 nvidia/Cosmos-1.0-Guardrail（Qwen3Guard 文本 + RetinaFace 视频人脸打码），可用 --cosmos3-no-guardrails 或 per-request 关闭<sup><a href="#ref6">[6]</a></sup>。</li>
+  <li><strong>动作物理 AI</strong>：forward-dynamics / policy / inverse-dynamics 三模式，DomainAwareLinear 每 embodiment 域独立权重；OpenPI websocket 实时 policy 服务。</li>
+  <li><strong>分辨率/时长模板</strong>：256p/480p/720p × 多宽高比，默认关闭（依赖 prompt upsampling 的 JSON 提示词）<sup><a href="#ref1">[1]</a></sup>。</li>
+</ul>
+
+<h2 id="sec4">4. 性能与加速数据</h2>
+<p>以下数据来自 <code>recipes/cosmos3/Cosmos3-Nano.md</code>（vllm-omni 实测，bf16、guardrails off）与模型卡<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref6">[6]</a></sup>，每行标注来源与配置。</p>
+
+<h3 id="sec4-1">4.1 性能数据表</h3>
+<table>
+  <tr><th>模型×卡</th><th>任务 / 分辨率·帧数</th><th>步数</th><th>配置</th><th>总时间</th><th>峰值显存</th><th>来源</th></tr>
+  <tr><td>1× B300</td><td>T2I 1024²</td><td>10 / 25 / 50</td><td>bf16，guardrails off</td><td>~0.4 / 0.7 / 1.3 s</td><td>—</td><td><sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>1× B300</td><td>T2V 1280×720</td><td>35</td><td>25 / 49 / 93 / 189 帧</td><td>~7 / 15 / 33 / ~93 s</td><td>~46 GiB（720p）</td><td><sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>1× B300</td><td>I2V 1280×720 / 189f</td><td>35</td><td>bf16</td><td>~99 s</td><td>~46 GiB</td><td><sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>1× B300</td><td>Action 640×480（FD 61f / policy 17f）</td><td>30</td><td>bf16</td><td>~4 s / ~1–3 s</td><td>—</td><td><sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>1× Ascend 910B/C</td><td>T2I 1024²</td><td>10</td><td>bf16</td><td>~8 s</td><td>—</td><td><sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>1× Ascend 910B/C</td><td>T2V 1280×720 / 49f</td><td>20</td><td>bf16</td><td>~55 s</td><td>~46 GiB</td><td><sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>1× Ascend 910B/C</td><td>I2V 720p / 25f</td><td>10</td><td>bf16</td><td>~25 s</td><td>—</td><td><sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>1× Ascend 910B/C</td><td>V2V 480×320 / 17f</td><td>10</td><td>bf16</td><td>~12 s</td><td>—</td><td><sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>—</td><td>transformer 权重 / 仓库</td><td>—</td><td>bf16</td><td>—</td><td>~17 GiB / ~33 GB 盘</td><td><sup><a href="#ref6">[6]</a></sup></td></tr>
+</table>
+
+<h3 id="sec4-2">4.2 加速效果表</h3>
+<table>
+  <tr><th>加速手段</th><th>前 → 后（时间 / 显存）</th><th>加速比</th><th>适用</th><th>来源</th></tr>
+  <tr><td>FP8 在线量化（--quantization fp8）</td><td>720p 峰值 50 → 36 GB</td><td>显存 ~28%↓（质量近 BF16）</td><td>显存受限 / 长视频</td><td><sup><a href="#ref6">[6]</a></sup>（官方）</td></tr>
+  <tr><td>Ulysses / TP 多卡</td><td>长序列显存/算力分摊</td><td>∝ 卡数（通信受限）</td><td>长视频、多 GPU</td><td><sup><a href="#ref1">[1]</a></sup>（官方）</td></tr>
+  <tr><td>--enable-layerwise-offload</td><td>小显存 GPU 可跑</td><td>—</td><td>消费级 / 小显存</td><td><sup><a href="#ref1">[1]</a></sup>（官方）</td></tr>
+  <tr><td>UND 文本 K/V 缓存</td><td>免每步（35×）与 CFG 分支重算文本</td><td>文本处理省 ~35×</td><td>所有视频/图像</td><td><sup><a href="#ref6">[6]</a></sup>（官方代码）</td></tr>
+  <tr><td>guardrails 关（--no-guardrails）</td><td>T2I 省 ~8% 时延</td><td>—</td><td>合规允许时</td><td><sup><a href="#ref6">[6]</a></sup>（官方）</td></tr>
+</table>
+<p class="note">分析：720p 长视频为计算受限（§3.1），多卡 SP/TP 与 FP8 直接降 FLOPs/显存；UN D K/V 缓存与 FA 已内建，属官方收益。消费级 GPU 主要靠 layerwise offload 与降低帧数/分辨率运行。</p>
+
+<h2 id="sec5">5. 参考文献</h2>
+<h4>官方资料</h4>
+<ol class="ref-list">
+  <li id="ref1">NVIDIA，<em>Cosmos3-Nano Model Card</em>（架构、参数量、I/O 规格、vLLM-Omni 用法）。https://huggingface.co/nvidia/Cosmos3-Nano</li>
+  <li id="ref2">NVIDIA，<em>Cosmos 3: Omnimodal World Models for Physical AI</em>（技术报告）。https://research.nvidia.com/labs/cosmos-lab/cosmos3/technical-report.pdf</li>
+  <li id="ref3">NVIDIA，<em>Cosmos3 Model Collection</em>。https://huggingface.co/collections/nvidia/cosmos3</li>
+  <li id="ref4">NVIDIA，<em>cosmos / cosmos-framework</em>（Prompt upsampling、RoboLab action transforms、vllm-cosmos3）。https://github.com/nvidia/cosmos</li>
+  <li id="ref5">NVIDIA，<em>Cosmos3-Super / Cosmos3-Edge</em> transformer config。https://huggingface.co/nvidia/Cosmos3-Super，https://huggingface.co/nvidia/Cosmos3-Edge</li>
+  <li id="ref6">vllm-project，<em>vllm-omni</em>（Cosmos3OmniDiffusersPipeline、cosmos3 目录、recipes/cosmos3）。https://github.com/vllm-project/vllm-omni</li>
+</ol>
+<h4>底层技术论文</h4>
+<ol class="ref-list" start="7">
+  <li id="ref7">Lipman et al., <em>Flow Matching for Generative Modeling</em>, ICLR 2023。https://arxiv.org/abs/2210.02747</li>
+  <li id="ref8">Zhao et al., <em>UniPC: A Unified Predictor-Corrector Framework for Fast Sampling of Diffusion Models</em>, NeurIPS 2023。https://arxiv.org/abs/2302.04867</li>
+  <li id="ref9">Peng et al., <em>Qwen2-VL/Qwen3-VL: Enhancing Vision-Language Models' Perception of the World at Any Resolution</em>（mRoPE / interleaved 3D 位置编码）。https://arxiv.org/abs/2409.12191</li>
+  <li id="ref10">Dao et al., <em>FlashAttention: Fast and Memory-Efficient Exact Attention</em>, NeurIPS 2022。https://arxiv.org/abs/2205.14135</li>
+</ol>
+<h4>开源组件与文档</h4>
+<ol class="ref-list" start="11">
+  <li id="ref11">Hugging Face diffusers，<em>AutoencoderKLWan / Wan2.2 VAE</em>（z_dim=48 配置）。https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers</li>
+  <li id="ref12">vLLM / vLLM-Ascend，<em>tensor/sequence parallel &amp; NPU 支持</em>。https://docs.vllm.ai，https://github.com/vllm-project/vllm-ascend</li>
+  <li id="ref13">NVIDIA，<em>Cosmos-1.0-Guardrail</em>（gated，Qwen3Guard + RetinaFace）。https://huggingface.co/nvidia/Cosmos-1.0-Guardrail</li>
+</ol>
+
+</body>
+</html>

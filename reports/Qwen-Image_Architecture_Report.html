@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Qwen-Image 架构分析报告 — MMDiT 20B · dim 3072/24头/60层 · Qwen-Image-VAE 8× · 1024²@50步 · 核心变化：双流 MMDiT / 原生文本渲染</title>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', htmlLabels: true, theme: 'default' });
+</script>
+<style>
+  body { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; margin: 24px auto; max-width: 1080px; padding: 0 16px; color: #202124; line-height: 1.7; }
+  h1 { border-bottom: 2px solid #1668dc; padding-bottom: 8px; }
+  h2 { border-left: 6px solid #1668dc; padding-left: 10px; margin-top: 40px; }
+  h3 { margin-top: 28px; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0 28px; font-size: 13.5px; }
+  th, td { border: 1px solid #dadce0; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #f1f3f4; }
+  .mermaid { margin: 16px 0 4px; text-align: center; }
+  .diag-cap { text-align: center; font-size: 12.5px; color: #5f6368; margin: 4px 0 6px; }
+  .toc a { text-decoration: none; color: #1668dc; }
+  .offline-note { background: #fff7e6; border: 1px solid #f0c36d; padding: 8px 12px; border-radius: 4px; font-size: 13px; margin: 12px 0; }
+  .ref-note { font-size: 13px; color: #5f6368; }
+  code { background: #f1f3f4; padding: 1px 5px; border-radius: 3px; font-family: Consolas, monospace; }
+</style>
+</head>
+<body>
+
+<h1>Qwen-Image 架构分析报告</h1>
+<p class="ref-note"><b>副标题：</b>MMDiT 20B · dim 3072 / 24 头 / 60 层 · Qwen-Image-VAE 8× 压缩 · 1024² @ 50 步 · 核心变化：双流 MMDiT + 原生文本渲染（基于 vllm-omni 推理实现逐算子核算）</p>
+
+<div class="offline-note">本报告为单文件自包含 HTML。离线打开时 Mermaid 图不会渲染（图块来自 CDN），但正文与规格表仍可完整阅读；联网后刷新即可显示。</div>
+
+<h2 id="toc">目录</h2>
+<div class="toc">
+  <p><a href="#sec0">0. 模型介绍</a></p>
+  <p><a href="#sec1">1. 整体架构</a></p>
+  <p><a href="#sec2">2. 关键模块</a></p>
+  <p><a href="#sec3">3. 推理优化</a></p>
+  <p><a href="#sec4">4. 性能与加速数据</a></p>
+  <p><a href="#sec5">5. 参考文献</a></p>
+</div>
+
+<h2 id="sec0">0. 模型介绍</h2>
+<p>Qwen-Image 是阿里 Qwen 团队 2025 年 8 月发布的图像生成基础模型<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref2">[2]</a></sup>，采用约 20B 参数的 <b>双流 MMDiT（Multimodal Diffusion Transformer）</b> 主干<sup><a href="#ref6">[6]</a></sup>，以 Flow Matching 范式训练<sup><a href="#ref7">[7]</a></sup>。其官方宣传核心是 <b>原生文本渲染</b>：对中英文复杂文本（多行排版、段落级语义、极小字号）保真度显著优于同期模型；同时支持风格迁移、物体增删、文字改写、人体姿态调整等编辑能力。核心变化相对前代（如 SD3 类 MMDiT）：文本条件改用 <b>Qwen2.5-VL 语言部分</b>（丢弃视觉塔），隐藏维 3584；VAE 由 <b>Wan-Video VAE 微调</b>而来（8× 空间压缩、16 通道潜空间）；60 层双流块内做 <b>joint attention（图像+文本 token 拼接后共同注意力）</b>，配合 QK-RMSNorm 与 RoPE-3D<sup><a href="#ref8">[8]</a></sup>。本报告基于 vllm-omni 的推理实现（<code>QwenImagePipeline</code> / <code>QwenImageTransformer2DModel</code>）逐算子核算 shape 与 dtype<sup><a href="#ref4">[4]</a></sup>。</p>
+
+<table>
+  <tr><th colspan="3">输入规格与序列长度（1024×1024 @ 50 步）</th></tr>
+  <tr><td>name: [dims] (values)</td><td>说明</td><td>序列长度</td></tr>
+  <tr><td>prompt_embeds: [B,T,3584] (1,1024,3584)</td><td>Qwen2.5-VL 最后一层隐藏态（文本仅，视觉塔已删除）</td><td>T ≤ 1024</td></tr>
+  <tr><td>z（噪声潜变量）: [B,16,1,128,128] (1,16,1,128,128)</td><td>VAE 8× 压缩后的 16 通道潜空间，帧维=1</td><td>128×128 = 16384 像素级</td></tr>
+  <tr><td>x（打包后）: [B,L,64] (1,4096,64)</td><td>2×2 patch 打包，16 通道×4 = 64</td><td>L = 64×64 = 4096</td></tr>
+  <tr><td>joint attention S = T + L</td><td>图像 token 与文本 token 拼接后共同注意力</td><td>S = 1024 + 4096 = 5120</td></tr>
+  <tr><td>timestep: [B] (1,)</td><td>除以 1000 后注入时间嵌入</td><td>50 步</td></tr>
+  <tr><td>image: [B,3,1024,1024] (1,3,1024,1024)</td><td>VAE 解码输出，fp32 clamp [-1,1]</td><td>—</td></tr>
+</table>
+
+<h2 id="sec1">1. 整体架构</h2>
+<p>整条管线由三大部分组成：<b>文本编码器</b>（Qwen2.5-VL，仅文本）生成 prompt embedding；<b>20B 双流 MMDiT</b>（<code>QwenImageTransformer2DModel</code>）在 Flow Matching 调度下逐步去噪；<b>Qwen-Image-VAE</b> 将潜空间解码为像素图。噪声经 2×2 patch 打包为 token（<code>_pack_latents</code>）进入主干，输出再解包（<code>_unpack_latents</code>）后经 VAE 解码。图 1 只对后续有专节分析的三类模块着色（主干红、文本编码器与 VAE 蓝），噪声/提示词/时间步/调度器/输出不着色。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    PROMPT["prompt"] -->|"txt: [B,T] (1,1024)"| TE["Qwen2_5_VL<br/>text_encoder"]
+    TE -->|"prompt_embeds: [B,T,3584] (1,1024,3584)"| TIN["txt_norm<br/>txt_in"]
+    TIN -->|"e: [B,T,3072] (1,1024,3072)"| TR["QwenImageTransformer2DModel"]
+    NOISE["randn"] -->|"z: [B,16,1,128,128] (1,16,1,128,128)"| PACK["pack"]
+    PACK -->|"x: [B,L,64] (1,4096,64)"| IMGIN["img_in"]
+    IMGIN -->|"x: [B,L,3072] (1,4096,3072)"| TR
+    TR -->|"y: [B,L,64] (1,4096,64)"| UNPACK["unpack"]
+    UNPACK -->|"z0: [B,16,1,128,128] (1,16,1,128,128)"| DEC["vae.decode"]
+    DEC -->|"image: [B,3,1024,1024] (1,3,1024,1024)"| OUT["image"]
+    TS["FlowMatchEuler<br/>x50"] -.->|"timestep /1000"| TR
+    class TR core;
+    class TE,DEC key;
+    class PROMPT,NOISE,OUT,TS,PACK,UNPACK,IMGIN,TIN aux;
+</div>
+<div class="diag-cap">图 1：Qwen-Image 整体数据流（shape 标注；dtype 见下表）</div>
+
+<table>
+  <tr><th colspan="3">图 1 算子变量</th></tr>
+  <tr><td>text_encoder</td><td>(arch) Qwen2_5_VL, (hidden) 3584, (layers) 28, (heads) 28, (kv_heads) 4</td><td>仅文本部分；视觉塔删除（<code>del visual_owner.visual</code>）</td></tr>
+  <tr><td>pack / unpack</td><td>(patch) 2×2, (in) 16, (out) 64</td><td>2×2 打包：16 通道×4 = 64</td></tr>
+  <tr><td>img_in / txt_in</td><td>(img) 64→3072, (txt) 3584→3072, bias=True</td><td>ReplicatedLinear，全精度（quant_config=None）</td></tr>
+  <tr><td>vae.decode</td><td>(z_dim) 16, (base_dim) 96, (dim_mult) [1,2,4,4]</td><td>Wan-VAE 微调（见 2.7）</td></tr>
+  <tr><th colspan="3">图 1 张量 dtype</th></tr>
+  <tr><td>prompt_embeds / e</td><td>[1,1024,3584] → [1,1024,3072]</td><td>bf16</td></tr>
+  <tr><td>z（噪声）</td><td>[1,16,1,128,128]</td><td>fp32（randn 初始化）</td></tr>
+  <tr><td>x / y</td><td>[1,4096,64]</td><td>bf16（主干主计算）</td></tr>
+  <tr><td>z0 / image</td><td>[1,16,1,128,128] → [1,3,1024,1024]</td><td>fp32（VAE I/O 关键路径）</td></tr>
+</table>
+
+<h3>1.1 统一命名规格</h3>
+<p>维度符号：<code>B</code>=batch，<code>T</code>=文本长度，<code>C</code>=主干隐藏维 3072，<code>L</code>=图像 token 序列长，<code>N</code>=注意力头数 24，<code>S</code>=注意力序列长，<code>D</code>=head_dim 128，<code>H/W</code>=像素高宽，<code>H'/W'</code>=潜空间高宽。数据边统一记为 <code>name: [dims] (concrete-values)</code>，dtype 一律在规格表中给出，不出现在图内。</p>
+
+<h3>1.2 全局规格表（系列）</h3>
+<table>
+  <tr><th>变体</th><th>参数规模</th><th>范式</th><th>文本编码器</th><th>VAE</th><th>分辨率</th><th>步数 / CFG</th><th>条件差异</th></tr>
+  <tr><td><b>Qwen-Image（本报告）</b></td><td>主干 ~20B</td><td>Flow Matching</td><td>Qwen2.5-VL（text only）</td><td>8×, z=16</td><td>支持多宽高比（默认 1024² 级）</td><td>50 步 / true_cfg 4.0</td><td>纯 T2I</td></tr>
+  <tr><td>Qwen-Image-2512</td><td>~20B</td><td>Flow Matching</td><td>同左</td><td>8×, z=16</td><td>同左</td><td>50 步</td><td>use_additional_t_cond（额外时间条件）</td></tr>
+  <tr><td>Qwen-Image-Edit / -2509 / -2511</td><td>~20B</td><td>Flow Matching</td><td>Qwen2.5-VL（含多图占位符）</td><td>8×, z=16</td><td>按输入图比例推算</td><td>50 步 / true_cfg 4.0</td><td>zero_cond_t + 条件图潜变量通道拼接（最多 4 图）</td></tr>
+  <tr><td>Qwen-Image-Layered</td><td>~20B</td><td>Flow Matching</td><td>同左</td><td>8×, z=16</td><td>同左</td><td>layers=2</td><td>分层编辑（zero_cond_t）</td></tr>
+</table>
+
+<h3>1.3 shape 核算表（主示例 1024² @ 50 步）</h3>
+<table>
+  <tr><th>阶段</th><th>张量 shape</th><th>来源公式</th></tr>
+  <tr><td>噪声潜变量</td><td>[1,16,1,128,128] fp32</td><td>H' = W' = 1024/8 = 128（VAE 8×）</td></tr>
+  <tr><td>pack 后 token</td><td>[1,4096,64]</td><td>L = 64×64 = 4096（128/2 patch）；通道 16×4=64</td></tr>
+  <tr><td>img_in 后</td><td>[1,4096,3072]</td><td>ReplicatedLinear 64→3072</td></tr>
+  <tr><td>文本投影后</td><td>[1,1024,3072]</td><td>txt_norm + txt_in 3584→3072</td></tr>
+  <tr><td>60 层双流块</td><td>[1,4096,3072]（图像流）</td><td>joint attention S = 5120</td></tr>
+  <tr><td>proj_out 后</td><td>[1,4096,64]</td><td>3072 → 2×2×16 = 64</td></tr>
+  <tr><td>unpack 后</td><td>[1,16,1,128,128]</td><td>逆 2×2 打包</td></tr>
+  <tr><td>VAE 解码后</td><td>[1,3,1024,1024] fp32</td><td>clamp [-1,1]</td></tr>
+</table>
+<p>token 数公式：<code>L = (H'/patch)·(W'/patch)·F' = 64×64×1 = 4096</code>；与 <code>_pack_latents</code> 的 reshape 一致<sup><a href="#ref4">[4]</a></sup>。混合精度策略：主干主计算 bf16，噪声初始化/时间嵌入调制/VAE I/O/归一化统计在 fp32（详见 §3.3）。</p>
+
+<h2 id="sec2">2. 关键模块</h2>
+
+<h3>2.1 主干（QwenImageTransformer2DModel）</h3>
+<p>主干即 20B 双流 MMDiT：图像 token（<code>img_in</code>）与文本 token（<code>txt_norm</code>+<code>txt_in</code>）分别投影到 3072 维后，进入 60 个 <code>QwenImageTransformerBlock</code>；图像流末端经 <code>norm_out</code>（AdaLN continuous）与 <code>proj_out</code> 映射回 64 通道的打包潜空间。时间嵌入由 <code>QwenTimestepProjEmbeddings</code> 生成（正弦 256 维 → MLP → 3072），RoPE 由 <code>QwenEmbedRope</code> 按帧/高/宽三轴生成。图 2 合并了容器总览与单层展开（一个展开块标注 ×60）。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [B,L,64] (1,4096,64)"| IMGIN["img_in<br/>Linear"]
+    IMGIN -->|"x: [B,L,3072] (1,4096,3072)"| BLK["QwenImageTransformerBlock<br/>×60"]
+    ETXT["e"] -->|"e: [B,T,3584] (1,1024,3584)"| TNORM["txt_norm<br/>RMSNorm"]
+    TNORM --> TIN["txt_in<br/>Linear"]
+    TIN -->|"e: [B,T,3072] (1,1024,3072)"| BLK
+    TSTEP["timestep"] --> TSE["time_text_embed"]
+    TSE -->|"temb: [B,3072] (1,3072)"| BLK
+    ROT["QwenEmbedRope"] -.->|"vid_freqs<br/>txt_freqs"| BLK
+    BLK -->|"[B,L,3072] (1,4096,3072)"| NOUT["norm_out<br/>AdaLN"]
+    NOUT --> POUT["proj_out<br/>Linear"]
+    POUT -->|"y: [B,L,64] (1,4096,64)"| Y["y"]
+    class BLK core;
+    class IMGIN,TIN,NOUT,POUT key;
+    class X,ETXT,TSTEP,Y,ROT,TSE,TNORM aux;
+</div>
+<div class="diag-cap">图 2：QwenImageTransformer2DModel 数据流（shape 标注；dtype 见下表）</div>
+
+<table>
+  <tr><th colspan="3">图 2 算子变量</th></tr>
+  <tr><td>img_in / txt_in</td><td>(in) 64 / 3584, (out) 3072, bias=True</td><td>ReplicatedLinear，全精度（#2728 边界层）</td></tr>
+  <tr><td>time_text_embed</td><td>(time_proj) 256, (embedder) 3072, (MLP) ReplicatedLinear</td><td>正弦嵌入，全精度（#2728）</td></tr>
+  <tr><td>QwenEmbedRope</td><td>(theta) 10000, (axes_dims) [16,56,56], (scale_rope) True</td><td>帧 16 / 高 56 / 宽 56，总计 128 = head_dim</td></tr>
+  <tr><td>QwenImageTransformerBlock</td><td>(num) 60</td><td>双流块，见 2.2</td></tr>
+  <tr><td>norm_out / proj_out</td><td>(norm) AdaLayerNormContinuous, (proj) 3072→64</td><td>全精度输出层（#2728）</td></tr>
+  <tr><th colspan="3">图 2 张量 dtype</th></tr>
+  <tr><td>x / e / y</td><td>[1,4096,64] / [1,1024,3072] / [1,4096,64]</td><td>bf16</td></tr>
+  <tr><td>temb</td><td>[1,3072]</td><td>fp32（调制关键路径）</td></tr>
+  <tr><td>vid_freqs / txt_freqs</td><td>[4096,128] / [1024,128]</td><td>复数→实/虚部 bf16</td></tr>
+</table>
+
+<h3>2.2 双流核心块（QwenImageTransformerBlock ×60）</h3>
+<p>每个块并行处理图像流与文本流：两流各自有独立的 <code>img_mod</code>/<code>txt_mod</code>（SiLU + Linear → 6·dim）生成调制参数，经 AdaLayerNorm 归一化后送入 <b>joint attention</b>（2.3）；注意力输出按流拆分，各流加 gate 残差后进入各自的 FFN 与二次调制。该结构对应 Megatron 的 DoubleStreamLayer 逻辑<sup><a href="#ref4">[4]</a></sup>。图 3 展开单块。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [B,L,3072] (1,4096,3072)"| N1["img_norm1<br/>AdaLN"]
+    ETXT["e"] -->|"e: [B,T,3072] (1,1024,3072)"| TN1["txt_norm1<br/>AdaLN"]
+    TEMB["temb"] -->|"temb: [B,3072] (1,3072)"| IMOD["img_mod<br/>SiLU+Linear"]
+    TEMB --> TMOD["txt_mod<br/>SiLU+Linear"]
+    IMOD -->|"6C"| N1
+    TMOD -->|"6C"| TN1
+    N1 --> CA["QwenImageCrossAttention"]
+    TN1 --> CA
+    CA -->|"img_out: [B,L,3072]"| G1["add_gate"]
+    X --> G1
+    CA -->|"txt_out: [B,T,3072]"| GT1["add_gate"]
+    ETXT --> GT1
+    G1 --> N2["img_norm2<br/>AdaLN"]
+    IMOD --> N2
+    N2 --> MLP["img_mlp<br/>FeedForward"]
+    MLP -->|"[B,L,3072]"| G2["add_gate"]
+    G1 --> G2
+    G2 -->|"x_out: [B,L,3072]"| XO["x_out"]
+    GT1 --> TN2["txt_norm2<br/>AdaLN"]
+    TMOD --> TN2
+    TN2 --> TMLP["txt_mlp<br/>FeedForward"]
+    TMLP -->|"[B,T,3072]"| GT2["add_gate"]
+    GT1 --> GT2
+    GT2 -->|"e_out: [B,T,3072]"| EO["e_out"]
+    class CA,MLP,TMLP core;
+    class N1,TN1,N2,TN2,IMOD,TMOD,G1,GT1,G2,GT2 aux;
+    class X,ETXT,TEMB,XO,EO aux;
+</div>
+<div class="diag-cap">图 3：QwenImageTransformerBlock 双流结构与调制（shape 标注；dtype 见下表）</div>
+
+<table>
+  <tr><th colspan="3">图 3 算子变量</th></tr>
+  <tr><td>img_mod / txt_mod</td><td>SiLU + Linear(dim→6·dim=18432), bias=True</td><td>img_mod 全精度；txt_mod 可量化（AutoRound W4A16）</td></tr>
+  <tr><td>img_norm1/2, txt_norm1/2</td><td>AdaLayerNorm(dim, elementwise_affine=False, eps=1e-6)</td><td>调制通道：shift/scale/gate × 2</td></tr>
+  <tr><td>QwenImageCrossAttention</td><td>joint attention，见 2.3</td><td>双流共用一次拼接注意力</td></tr>
+  <tr><td>img_mlp / txt_mlp</td><td>FeedForward(dim=3072, mult=4 → inner=12288, act=GELU-tanh)</td><td>ColumnParallelLinear + RowParallelLinear</td></tr>
+  <tr><th colspan="3">图 3 张量 dtype</th></tr>
+  <tr><td>x / e</td><td>[1,4096,3072] / [1,1024,3072]</td><td>bf16</td></tr>
+  <tr><td>mod 参数（6C）</td><td>[1,6,3072]</td><td>fp32（调制关键路径）</td></tr>
+  <tr><td>fp16 clip</td><td>—</td><td>fp16 时 clip(-65504,65504) 防溢出</td></tr>
+</table>
+
+<h3>2.3 注意力内部（QwenImageCrossAttention）</h3>
+<p>图像流经 <code>to_qkv</code>、文本流经 <code>add_kv_proj</code>（注意：文本也有自己的 query，不是纯 KV 注入）分别投影；两流各自做 <b>QK-RMSNorm</b> 与 <b>RoPE-3D</b> 后，query/key/value 沿序列维拼接（<code>txt_query ‖ img_query</code>），跑一次非因果 joint attention（<code>causal=False</code>，FlashAttention 内核<sup><a href="#ref9">[9]</a></sup>），输出再拆分回两流，分别经 <code>to_out</code> / <code>to_add_out</code> 线性映射。图 4 展示该内部结构。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [B,L,3072] (1,4096,3072)"| QKV["to_qkv<br/>QKVParallelLinear"]
+    QKV -->|"[B,L,9216] (1,4096,9216)"| SP1["split"]
+    SP1 -->|"q/k/v"| QK["QKNorm<br/>RMSNorm"]
+    QK --> ROT["RoPE_3D"]
+    ETXT["e"] -->|"e: [B,T,3072] (1,1024,3072)"| AKV["add_kv_proj<br/>QKVParallelLinear"]
+    AKV -->|"[B,T,9216] (1,1024,9216)"| SP2["split"]
+    SP2 -->|"q/k/v"| QK2["QKNorm<br/>RMSNorm"]
+    QK2 --> ROT2["RoPE_3D"]
+    ROT --> CAT["cat"]
+    ROT2 --> CAT
+    CAT -->|"joint: [B,S,3072] (1,5120,3072)"| ATT["flash_attention"]
+    MASK["attn_mask"] -.->|"[B,S]"| ATT
+    ATT -->|"[B,S,3072] (1,5120,3072)"| SP3["split"]
+    SP3 -->|"img"| TOUT["to_out<br/>RowParallelLinear"]
+    SP3 -->|"txt"| TAOUT["to_add_out<br/>RowParallelLinear"]
+    TOUT -->|"img_out: [B,L,3072]"| IOUT["img_out"]
+    TAOUT -->|"txt_out: [B,T,3072]"| TOUT2["txt_out"]
+    class ATT,QKV,AKV,TOUT,TAOUT core;
+    class QK,QK2,ROT,ROT2,CAT,SP1,SP2,SP3,MASK aux;
+    class X,ETXT,IOUT,TOUT2 aux;
+</div>
+<div class="diag-cap">图 4：QwenImageCrossAttention joint attention 内部结构（shape 标注；dtype 见下表）</div>
+
+<table>
+  <tr><th colspan="3">图 4 算子变量</th></tr>
+  <tr><td>to_qkv / add_kv_proj</td><td>(heads) 24, (head_dim) 128, (total) 24×128=3072</td><td>QKVParallelLinear，MHA（kv_heads=24）</td></tr>
+  <tr><td>QK-Norm</td><td>RMSNorm(head_dim=128, eps=1e-6)</td><td>query 与 key 各自归一化</td></tr>
+  <tr><td>RoPE_3D</td><td>(is_neox_style) False, (cos/sin 来自 vid_freqs/txt_freqs)</td><td>图像与文本位置分别旋转</td></tr>
+  <tr><td>flash_attention</td><td>(num_heads) 24, (head_size) 128, (causal) False, (softmax_scale) 1/√128</td><td>joint 序列 S = T+L = 5120</td></tr>
+  <tr><td>to_out / to_add_out</td><td>RowParallelLinear(3072→3072, bias=True)</td><td>两流各自的输出投影</td></tr>
+  <tr><th colspan="3">图 4 张量 dtype</th></tr>
+  <tr><td>q/k/v / joint</td><td>[1,5120,9216] / [1,5120,3072]</td><td>bf16</td></tr>
+  <tr><td>cos/sin（RoPE）</td><td>[5120,128]</td><td>bf16（.to(query.dtype)）</td></tr>
+  <tr><td>attn_mask</td><td>[B,S] bool 或 None</td><td>bool（见 2.4）</td></tr>
+</table>
+
+<h4>2.3.1 注意力掩码（最高变体部分）</h4>
+<p>Qwen-Image 的 joint attention 是<b>非因果</b>的：文本 token 与图像 token 拼接后双向全注意力。掩码只负责<b>剔除 padding / 无效位置</b>，不是前缀 LM 因果掩码。三种掩码变体：① 无掩码（所有位置有效）；② 仅文本掩码（prompt 右侧 padding 位置置 0）；③ SP 自动 padding 掩码（序列并行对 L 做 padding 时，padding 位置置 False，由 <code>mask_sp_padding</code> 控制）。图 5 展示掩码构建。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    TM["txt_mask<br/>[B,T] bool"] --> CATM["cat"]
+    IM["img_mask<br/>[B,L] bool"] --> CATM
+    CATM -->|"[B,T+L] bool"| SPAD["sp_pad"]
+    SPAD -->|"joint_mask: [B,S]"| ATT["flash_attention"]
+    class ATT core;
+    class TM,IM,CATM,SPAD aux;
+</div>
+<div class="diag-cap">图 5：joint attention 掩码构建（非因果，仅剔除 padding；dtype 见下表）</div>
+
+<table>
+  <tr><th colspan="3">图 5 算子变量 / 掩码变体</th></tr>
+  <tr><td>① 无掩码</td><td>attn_metadata=None</td><td>全部位置有效</td></tr>
+  <tr><td>② 文本掩码</td><td>[B,T+L] = cat(txt_mask, ones(L))</td><td>prompt 右 padding 置 0</td></tr>
+  <tr><td>③ SP padding 掩码</td><td>L→ceil(L/R)·R 后置 padding 位置 False</td><td>mask_sp_padding=True 时启用；False 时跳过避免 varlen 路径</td></tr>
+  <tr><td>encode_prompt 截断</td><td>prompt_embeds[:, :1024]</td><td>mask 同步截断</td></tr>
+  <tr><th colspan="3">图 5 张量 dtype</th></tr>
+  <tr><td>joint_mask</td><td>[1,5120]</td><td>bool</td></tr>
+</table>
+
+<h3>2.4 条件嵌入与调制</h3>
+<p>条件来源有三：<b>时间步</b>（正弦 256 维 → MLP 3072 → per-block 调制）、<b>文本</b>（Qwen2.5-VL 输出经 txt_in 投影）、<b>位置</b>（RoPE-3D 按帧/高/宽三轴）。其中调制（AdaLN）是精度敏感路径：vllm-omni 将 <code>time_text_embed</code>、<code>img_mod</code>、<code>norm_out.linear</code> 均保持未量化（<code>quant_config=None</code>），以保 bf16 之外的数值稳定<sup><a href="#ref4">[4]</a></sup>。</p>
+
+<h3>2.5 文本编码器（Qwen2.5-VL，text only）</h3>
+<p>管线加载 <code>Qwen2_5_VLForConditionalGeneration</code> 并<b>删除视觉塔</b>（避免其占用显存），仅用语言模型部分生成 prompt embedding；采用 Qwen prompt 模板（system 描述指令 + user 提示），并丢弃模板前缀前 34 个 token（<code>prompt_template_encode_start_idx=34</code>），最后截断到 1024<sup><a href="#ref4">[4]</a></sup>。图 6。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    IDS["input_ids"] -->|"input_ids: [B,T] (1,1024)"| EMB["embed_tokens"]
+    EMB -->|"[B,T,3584] (1,1024,3584)"| DL["Qwen2_5VLDecoderLayer<br/>×28"]
+    DL -->|"[B,T,3584]"| NORM["RMSNorm"]
+    NORM -->|"e0: [B,T,3584] (1,1024,3584)"| DROP["drop_prefix34"]
+    DROP -->|"e: [B,T,3584] (1,1024,3584)"| OUT2["prompt_embeds"]
+    class DL key;
+    class IDS,EMB,NORM,DROP,OUT2 aux;
+</div>
+<div class="diag-cap">图 6：文本编码器（Qwen2.5-VL，仅文本部分；shape 标注）</div>
+
+<table>
+  <tr><th colspan="3">图 6 算子变量</th></tr>
+  <tr><td>Qwen2.5-VL（text）</td><td>(hidden) 3584, (layers) 28, (heads) 28, (kv_heads) 4, (ffn) 18944, (vocab) 152064</td><td>GQA（28:4）；视觉塔删除</td></tr>
+  <tr><td>prompt 模板</td><td>system 描述指令 + user + assistant 前缀</td><td>prefix 34 token 丢弃</td></tr>
+  <tr><td>encode_prompt</td><td>截断到 max_sequence_length=1024</td><td>mask 同步</td></tr>
+  <tr><th colspan="3">图 6 张量 dtype</th></tr>
+  <tr><td>input_ids</td><td>[1,1024]</td><td>int64</td></tr>
+  <tr><td>prompt_embeds</td><td>[1,1024,3584]</td><td>bf16</td></tr>
+</table>
+
+<h3>2.6 VAE 编码器（AutoencoderKLQwenImage）</h3>
+<p>Qwen-Image-VAE 由 Wan-Video VAE 微调而来<sup><a href="#ref5">[5]</a></sup><sup><a href="#ref11">[11]</a></sup>：encoder 为 3D 因果卷积堆叠，<code>conv_in 3→96</code>，经 4 个 down-block（各 2 个 ResidualBlock + Resample，空间 8× 下采样），mid-block 单层注意力，末端 <code>conv_out 384→32</code>（z_dim×2），<code>quant_conv</code> 保持 32 通道，最后 <code>DiagonalGaussianDistribution</code> 采样得 16 通道潜变量。因果 3D 卷积配合 <code>feat_cache</code> 支持逐帧流式（视频用）；图像 F'=1 时退化为单帧。图 7。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    IMG["image"] -->|"image: [B,3,1,1024,1024]"| CIN["conv_in<br/>CausalConv3d"]
+    CIN -->|"[B,96,1,1024,1024]"| DB["Down_ResidualBlock<br/>×8"]
+    DB -->|"[B,384,1,128,128]"| MID["MidBlock"]
+    MID -->|"[B,384,1,128,128]"| NOUT["norm_out"]
+    NOUT --> COUT["conv_out<br/>CausalConv3d"]
+    COUT -->|"h: [B,32,1,128,128]"| QCONV["quant_conv"]
+    QCONV -->|"[B,32,1,128,128]"| GS["gauss_sample"]
+    GS -->|"z: [B,16,1,128,128]"| Z["z"]
+    class CIN,DB,MID,COUT key;
+    class IMG,NOUT,QCONV,GS,Z aux;
+</div>
+<div class="diag-cap">图 7：VAE 编码器（8× 空间压缩；shape 标注）</div>
+
+<table>
+  <tr><th colspan="3">图 7 算子变量</th></tr>
+  <tr><td>conv_in</td><td>CausalConv3d(3→96, k=3, p=1)</td><td>因果 padding 在时间维</td></tr>
+  <tr><td>Down_ResidualBlock</td><td>(num_res_blocks) 2 × 4 块 = 8</td><td>RMS_norm + SiLU + CausalConv3d，shortcut conv</td></tr>
+  <tr><td>Resample</td><td>downsample2d / downsample3d</td><td>空间 /2（第 1 块 2D，后两块 3D）；总 8×</td></tr>
+  <tr><td>MidBlock</td><td>ResidualBlock + AttentionBlock + ResidualBlock</td><td>单头 self-attn（F.scaled_dot_product_attention）</td></tr>
+  <tr><td>quant_conv / gauss_sample</td><td>CausalConv3d(32→32, k=1)；DiagonalGaussian</td><td>输出 z_dim=16</td></tr>
+  <tr><th colspan="3">图 7 张量 dtype</th></tr>
+  <tr><td>image / z</td><td>[1,3,1,1024,1024] / [1,16,1,128,128]</td><td>fp32（VAE I/O 关键路径）</td></tr>
+</table>
+
+<h3>2.7 VAE 解码器 + 流式</h3>
+<p>解码器镜像编码器：<code>post_quant_conv 16→16</code>，<code>conv_in 16→384</code>，mid-block，3 个 Up-block（各 3 个 ResidualBlock + Upsample，空间 8× 上采样），末端 <code>conv_out 96→3</code>，输出 clamp[-1,1]。<code>use_tiling</code> 支持按瓦片解码大图降显存；<code>feat_cache</code> 支持逐帧流式。管线在解码前先做 <code>x/λ_std + μ</code> 反归一化（<code>latents_std/latents_mean</code>）。图 8。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    Z["z"] -->|"z: [B,16,1,128,128]"| PQ["post_quant_conv"]
+    PQ -->|"[B,16,1,128,128]"| CIN["conv_in<br/>CausalConv3d"]
+    CIN -->|"[B,384,1,128,128]"| MID["MidBlock"]
+    MID -->|"[B,384,1,128,128]"| UB["Up_ResidualBlock<br/>×9"]
+    UB -->|"[B,96,1,1024,1024]"| NOUT["norm_out"]
+    NOUT --> COUT["conv_out<br/>CausalConv3d"]
+    COUT -->|"[B,3,1,1024,1024]"| CLAMP["clamp"]
+    CLAMP -->|"image: [B,3,1024,1024]"| IMG["image"]
+    class CIN,MID,UB,COUT key;
+    class Z,PQ,NOUT,CLAMP,IMG aux;
+</div>
+<div class="diag-cap">图 8：VAE 解码器（8× 空间上采样；shape 标注）</div>
+
+<table>
+  <tr><th colspan="3">图 8 算子变量</th></tr>
+  <tr><td>post_quant_conv</td><td>CausalConv3d(16→16, k=1)</td><td>解码入口</td></tr>
+  <tr><td>Up_ResidualBlock</td><td>3 × 3 块 = 9 个 ResidualBlock</td><td>各块含 upsample2d/3d</td></tr>
+  <tr><td>conv_out</td><td>CausalConv3d(96→3, k=3, p=1)</td><td>输出 RGB</td></tr>
+  <tr><td>反归一化</td><td>x = z/λ_std + μ（管线内）</td><td>fp32，latents_std/latents_mean 16 通道</td></tr>
+  <tr><td>流式 / tiling</td><td>feat_cache、tile_sample_min 256</td><td>解码并行/大图降显存</td></tr>
+  <tr><th colspan="3">图 8 张量 dtype</th></tr>
+  <tr><td>z / image</td><td>[1,16,1,128,128] / [1,3,1024,1024]</td><td>fp32</td></tr>
+</table>
+
+<h2 id="sec3">3. 推理优化</h2>
+
+<h3>3.1 计算量与计算强度</h3>
+<p>以下按 §2 关键模块核算单次前向 FLOPs（B=1，L=4096，T=1024，C=3072，ffn=12288，N=24，D=128）：</p>
+<table>
+  <tr><th>模块</th><th>算子</th><th>FLOPs 公式</th><th>数值（单块）</th></tr>
+  <tr><td>QwenImageCrossAttention</td><td>to_qkv（图像）</td><td>2·L·C·(3C) = 6·L·C²</td><td>6·4096·3072² ≈ 2.32e11</td></tr>
+  <tr><td>QwenImageCrossAttention</td><td>add_kv_proj（文本）</td><td>2·T·C·(3C) = 6·T·C²</td><td>6·1024·3072² ≈ 5.80e10</td></tr>
+  <tr><td>flash_attention</td><td>QKᵀ + ·V（S=T+L）</td><td>2·(2·N·S²·D)</td><td>4·24·5120²·128 ≈ 3.22e11</td></tr>
+  <tr><td>QwenImageCrossAttention</td><td>to_out + to_add_out</td><td>2·L·C² + 2·T·C²</td><td>7.73e10 + 1.93e10 ≈ 9.66e10</td></tr>
+  <tr><td>img_mlp + txt_mlp</td><td>FFN（上下投影×2）</td><td>4·L·C·ffn + 4·T·C·ffn</td><td>6.19e11 + 1.55e11 ≈ 7.73e11</td></tr>
+  <tr><th colspan="3">单块合计 / 60 块 / 50 步×CFG2</th><th>≈1.48e12 / 8.9e13 / ≈8.9 PFLOPs</th></tr>
+</table>
+<p>注意力占单块 ≈ 3.22e11 / 1.48e12 ≈ 22%，FFN 占 ≈ 52%，投影占 ≈ 26%。几何强度（GEMM 权重复用）≈ 2S/2 字节 ≈ 4096 FLOPs/byte，远高于 H100 机器平衡（≈295）→ <b>计算受限</b>；优化应聚焦 FLOPs 削减（FP8、步蒸馏、SP 压缩每卡 S²）。</p>
+
+<h3>3.2 多卡并行</h3>
+<p>vllm-omni 为 Qwen-Image 提供<b>官方</b>的 TP / SP（Ulysses & Ring）/ CFG-Parallel / HSDP（FSDP2）支持<sup><a href="#ref12">[12]</a></sup><sup><a href="#ref13">[13]</a></sup>。通信量理论估算（bf16，c=2，R=rank 数，C=3072，S=5120）：</p>
+<table>
+  <tr><th>策略</th><th>通信量/前向（近似）</th><th>适用</th></tr>
+  <tr><td>TP</td><td>≈ L·2·(R−1)/R·B·S·C·c ≈ 60·2·B·S·3072·2</td><td>权重分片、中序列、低延迟</td></tr>
+  <tr><td>SP（Ulysses all-to-all）</td><td>≈ L·2·B·S·C·c（Q/K/V 与输出各一次）</td><td>长序列：S 大时 SP 胜，注意力降到 O((S/R)²)</td></tr>
+  <tr><td>CFG-Parallel</td><td>正/负分支各占一个 rank，仅最终融合通信</td><td>true_cfg>1 时约 1.8× 加速</td></tr>
+  <tr><td>HSDP（FSDP2）</td><td>≈ P·c = 40 GB 权重 all-gather/前向</td><td>单卡放不下 20B 主干时</td></tr>
+</table>
+<p>Qwen-Image 图像 token 4096 属于中等序列：单卡注意力 O(5120²) 可接受，TP 足够；超高分辨率或批量大时 SP 更有优势。文本 embedding 在 SP 下需保持复制（<code>split_text_embed_in_sp=False</code>），因为双流注意力要求文本 KV 完整可见<sup><a href="#ref4">[4]</a></sup>。</p>
+
+<h3>3.3 低精量化</h3>
+<p>官方主计算为 <b>bf16</b>；fp32 关键路径包括：噪声初始化（randn）、时间嵌入与调制（<code>temb</code>、mod 参数）、VAE 编解码 I/O、归一化统计、输出 clamp。代码显式将 <code>img_in</code>/<code>txt_in</code>/<code>time_text_embed</code>/<code>img_mod.1</code>/<code>norm_out.linear</code> 设为 <code>quant_config=None</code>（不参与量化）以保证边界与调制层精度<sup><a href="#ref4">[4]</a></sup>。量化支持（官方/社区）：</p>
+<ul>
+  <li><b>FP8 W8A8</b>（官方在线/序列化）——Qwen-Image 已验证，FP8 敏感流可跳过 <code>img_mlp</code><sup><a href="#ref14">[14]</a></sup></li>
+  <li><b>Int8 W8A8</b>（官方在线）——已验证</li>
+  <li><b>ModelOpt FP8 / 混合 FP8+NVFP4</b>（社区预量化 checkpoint，B200）——敏感注意力层 FP8、重 MLP/输出层 NVFP4</li>
+  <li><b>GGUF</b>（社区）——transformer 权重 4-bit</li>
+  <li><b>AutoRound W4A16</b>（官方工具）——txt_mod 量化、img_mod 保精</li>
+</ul>
+
+<h3>3.4 显存优化</h3>
+<p>显存理论估算（bf16）：权重 20B×2 ≈ 40 GB（主干）+ 文本编码器 ≈ 3B×2 ≈ 6 GB + VAE ≈ 0.7B×2 ≈ 1.4 GB ≈ <b>48 GB 总量</b>。单层激活峰值在 FFN 中间态：4096×12288×2 ≈ 100 MB（图像流）——远小于权重，故<b>权重主导</b>。FlashAttention 免掉 O(S²)=24·5120²·2 ≈ 1.3 GB/层的 score 矩阵。优化手段（官方）：</p>
+<ul>
+  <li><b>模型级（顺序）CPU offload</b>——DiT 与文本编码器互斥驻留，VAE 常驻；适合单卡<sup><a href="#ref15">[15]</a></sup></li>
+  <li><b>Layerwise offload</b>——单块常驻 GPU + 计算/拷贝重叠（copy_stream + pinned memory）；QwenImage 用 <code>transformer_blocks</code> 属性声明块容器</li>
+  <li><b>视觉塔删除</b>——T2I 不用的 Qwen2.5-VL 视觉塔直接释放，省数 GB</li>
+  <li><b>多线程权重加载</b>——Qwen-Image 53.7 GiB 从 168s 降到 27s（6.2×）<sup><a href="#ref4">[4]</a></sup></li>
+  <li><b>VAE 瓦片解码</b>——大图按 256 瓦片 + 重叠 stride 降峰值</li>
+</ul>
+
+<h3>3.5 FA 稀疏</h3>
+<p>注意力后端按角色选择（TORCH_SDPA / CUDNN_ATTN / FLASHINFER_ATTN 等），默认在 mask 重的扩散模型上偏 <code>CUDNN_ATTN</code>（避开 PyTorch SDPA 对 masked 调用挑 EFFICIENT_ATTENTION 的 quirk）<sup><a href="#ref12">[12]</a></sup>。Qwen-Image 的 joint attention 是<b>全局稠密</b>（无窗口稀疏），可通过 SP 把每卡注意力降到 O((S/R)²)；掩码为 bool 有效性掩码，走 varlen 或 4D mask 路径。社区另有 SAGE/SageAttention 稀疏核（非官方）。</p>
+
+<h3>3.6 少步蒸馏</h3>
+<p>官方 <code>QwenImageDMD2Pipeline</code> 支持 DMD2 蒸馏模型<sup><a href="#ref10">[10]</a></sup>（如 <code>nvidia/Qwen-Image-Flash</code>），默认 4 步、guidance 1.0（<code>DMD2Config.num_inference_steps=4</code>）<sup><a href="#ref4">[4]</a></sup>。社区提供 <code>lightx2v/Qwen-Image-Lightning</code> 等 LoRA 蒸馏，配合 TeaCache 可实现数倍加速。</p>
+
+<h3>3.7 算子融合</h3>
+<table>
+  <tr><th>算子</th><th>类型</th><th>输入 shape</th><th>输出 shape</th><th>瓶颈</th></tr>
+  <tr><td>img_norm1/2 + AdaLN</td><td>向量（norm + scale/shift）</td><td>[1,4096,3072] + e[1,6,3072]</td><td>[1,4096,3072]</td><td>带宽</td></tr>
+  <tr><td>to_qkv / add_kv_proj</td><td>矩阵 GEMM</td><td>[1,·,3072] × [3072,9216]</td><td>[1,·,9216]</td><td>算力</td></tr>
+  <tr><td>QK-Norm + RoPE</td><td>向量</td><td>[1,·,24,128]</td><td>[1,·,24,128]</td><td>带宽</td></tr>
+  <tr><td>flash_attention</td><td>已融合矩阵</td><td>q,k,v [1,5120,24,128]</td><td>[1,5120,24,128]</td><td>算力/带宽</td></tr>
+  <tr><td>to_out / to_add_out</td><td>矩阵 GEMM</td><td>[1,·,3072]</td><td>[1,·,3072]</td><td>算力</td></tr>
+  <tr><td>residual + gate</td><td>向量</td><td>[1,·,3072]</td><td>[1,·,3072]</td><td>带宽</td></tr>
+  <tr><td>img_mlp / txt_mlp</td><td>矩阵 GEMM + GELU</td><td>[1,·,3072] × [3072,12288]</td><td>[1,·,12288] → [1,·,3072]</td><td>算力</td></tr>
+</table>
+<p>融合建议：① QKV 单 GEMM（vllm-omni 已用 <code>QKVParallelLinear</code> 合并）；② Linear+GELU epilogue 融合（上投影）；③ vector 链（norm→AdaLN→RoPE）合并为单 kernel；④ FlashAttention 已融合 QKᵀ+softmax+·V，其 prologue（QK-Norm/RoPE）可并入；⑤ 文本 K/V 可在去噪步间缓存（文本 embedding 每步不变）。</p>
+
+<h3>3.8 其他（宣传特性）</h3>
+<ul>
+  <li><b>原生文本渲染</b>——Qwen prompt 模板（"Describe the image by detailing…"）强化文本语义注入，配合 3584 维文本编码器是中文/英文精细文字渲染的关键<sup><a href="#ref1">[1]</a></sup></li>
+  <li><b>8× 高压缩 VAE</b>——token 数仅为 16 通道×64×64 = 4096，直接降低主干 FLOPs</li>
+  <li><b>动态 shift 调度</b>——按 image_seq_len 在 [0.5, 0.9] 间插值 <code>mu</code>，改善大图质量</li>
+  <li><b>step-wise continuous batching</b>——支持 <code>--step-execution</code> 逐请求去噪，兼容请求可共批（不同步数不可共批）</li>
+  <li><b>TeaCache</b>——官方缓存后端，Qwen-Image 双流 transformer 有专门多项式系数，1.5–2× 加速</li>
+</ul>
+
+<h2 id="sec4">4. 性能与加速数据</h2>
+
+<h3>4.1 性能数据表</h3>
+<table>
+  <tr><th>模型</th><th>卡</th><th>分辨率/步数</th><th>配置</th><th>总时间</th><th>峰值显存</th><th>来源</th></tr>
+  <tr><td>Qwen-Image（T2I）</td><td>sm_120 RTX Pro 6000 Blackwell</td><td>1024² / 50 步</td><td>BF16，TORCH_SDPA</td><td>17.41 s</td><td>—</td><td><sup><a href="#ref12">[12]</a></sup></td></tr>
+  <tr><td>Qwen-Image（T2I）</td><td>同上</td><td>1024² / 50 步</td><td>BF16，CUDNN_ATTN</td><td>15.14 s</td><td>—</td><td><sup><a href="#ref12">[12]</a></sup></td></tr>
+  <tr><td>Qwen-Image（T2I）</td><td>同上</td><td>1024² / 50 步</td><td>BF16，FLASHINFER_ATTN</td><td>16.02 s</td><td>—</td><td><sup><a href="#ref12">[12]</a></sup></td></tr>
+  <tr><td>Qwen-Image-2512</td><td>2× B200（TP=2）</td><td>1024² / 20 步</td><td>BF16</td><td>2.696 s</td><td>99,000 MiB</td><td><sup><a href="#ref3">[3]</a></sup></td></tr>
+  <tr><td>Qwen-Image-2512</td><td>2× B200（TP=2）</td><td>1024² / 20 步</td><td>ModelOpt FP8（CUTLASS）</td><td>2.663 s</td><td>85,760 MiB</td><td><sup><a href="#ref3">[3]</a></sup></td></tr>
+  <tr><td>Qwen-Image-2512</td><td>2× B200（TP=2）</td><td>1024² / 20 步</td><td>混合 FP8/NVFP4（CUTLASS）</td><td>2.584 s</td><td>84,412 MiB</td><td><sup><a href="#ref3">[3]</a></sup></td></tr>
+</table>
+
+<h3>4.2 加速效果表</h3>
+<table>
+  <tr><th>加速手段</th><th>前 → 后（时间 / 显存）</th><th>加速比</th><th>官方/社区</th><th>来源</th></tr>
+  <tr><td>CUDNN_ATTN 后端</td><td>17.41 → 15.14 s</td><td>1.15×</td><td>官方</td><td><sup><a href="#ref12">[12]</a></sup></td></tr>
+  <tr><td>多线程权重加载（4 线程）</td><td>168 → 27 s</td><td>6.2×</td><td>官方</td><td><sup><a href="#ref4">[4]</a></sup></td></tr>
+  <tr><td>ModelOpt FP8（2512）</td><td>2.696 → 2.663 s / 99.0 → 85.8 GB</td><td>1.01× / −13 GB</td><td>社区 checkpoint</td><td><sup><a href="#ref3">[3]</a></sup></td></tr>
+  <tr><td>混合 FP8/NVFP4（2512）</td><td>2.696 → 2.584 s / 84.4 GB</td><td>1.04×</td><td>社区 checkpoint</td><td><sup><a href="#ref3">[3]</a></sup></td></tr>
+  <tr><td>TeaCache</td><td>—</td><td>1.5–2×</td><td>官方</td><td><sup><a href="#ref16">[16]</a></sup></td></tr>
+  <tr><td>DMD2 少步蒸馏（Flash）</td><td>50 步 → 4 步</td><td>12.5× 步数缩减</td><td>官方 pipeline + 社区权重</td><td><sup><a href="#ref4">[4]</a></sup></td></tr>
+</table>
+<p>小结：Qwen-Image 以权重为主导（bf16 全量约 48 GB），单 80 GB 卡可直接部署；量化（FP8/NVFP4）主要省显存（B200 下约 −14 GB）并略有提速；真正的大幅加速来自少步蒸馏与 TeaCache 组合。消费级 GPU 需 CPU offload 或量化。</p>
+
+<h2 id="sec5">5. 参考文献</h2>
+<h3>官方资料</h3>
+<ol>
+  <li id="ref1"><a href="https://arxiv.org/abs/2508.02324">Qwen-Image Technical Report</a>, Chenfei Wu et al., arXiv:2508.02324, 2025.</li>
+  <li id="ref2"><a href="https://qwenlm.github.io/blog/qwen-image/">Qwen-Image: Crafting with Native Text Rendering</a>, Qwen Team Blog, 2025-08.</li>
+  <li id="ref3"><a href="https://huggingface.co/Qwen/Qwen-Image">Qwen/Qwen-Image Model Card</a>（含 Qwen-Image-2512 等系列）, Hugging Face.</li>
+  <li id="ref4"><a href="https://github.com/vllm-project/vllm-omni">vllm-omni</a> 代码与文档（<code>vllm_omni/diffusion/models/qwen_image/</code>）, vLLM project.</li>
+</ol>
+<h3>底层技术论文</h3>
+<ol start="5">
+  <li id="ref5"><a href="https://huggingface.co/papers/2503.20314">Wan: Open and Advanced Large-Scale Video Generative Models</a>, arXiv:2503.20314（Qwen-Image-VAE 微调自 Wan-VAE）.</li>
+  <li id="ref6"><a href="https://arxiv.org/abs/2403.03206">Scaling Rectified Flow Transformers for High-Resolution Image Synthesis（SD3 MMDiT）</a>, arXiv:2403.03206.</li>
+  <li id="ref7"><a href="https://arxiv.org/abs/2210.02747">Flow Matching for Generative Modeling</a>, arXiv:2210.02747.</li>
+  <li id="ref8"><a href="https://arxiv.org/abs/2104.09864">RoFormer: Enhanced Transformer with Rotary Position Embedding</a>, arXiv:2104.09864.</li>
+  <li id="ref9"><a href="https://arxiv.org/abs/2205.14135">FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</a>, arXiv:2205.14135.</li>
+  <li id="ref10"><a href="https://arxiv.org/abs/2404.03260">DMD2: A Powerful Diffusion Distillation Strategy</a>, arXiv:2404.03260.</li>
+</ol>
+<h3>开源组件与文档</h3>
+<ol start="11">
+  <li id="ref11"><a href="https://huggingface.co/docs/diffusers">Hugging Face Diffusers</a>（<code>QwenImageTransformer2DModel</code> / <code>AutoencoderKLQwenImage</code> 上游实现）.</li>
+  <li id="ref12"><a href="https://github.com/vllm-project/vllm-omni/blob/main/docs/user_guide/diffusion/attention_backends.md">vllm-omni Diffusion Attention Backends</a>（含 Qwen-Image 1024² 基准表）.</li>
+  <li id="ref13"><a href="https://github.com/vllm-project/vllm-omni/blob/main/docs/user_guide/diffusion/parallelism/overview.md">vllm-omni Parallelism Guide</a>.</li>
+  <li id="ref14"><a href="https://github.com/vllm-project/vllm-omni/blob/main/docs/user_guide/quantization/overview.md">vllm-omni Quantization Overview</a>（FP8 / Int8 / ModelOpt / GGUF）.</li>
+  <li id="ref15"><a href="https://github.com/vllm-project/vllm-omni/blob/main/docs/user_guide/diffusion/cpu_offload_diffusion.md">vllm-omni CPU Offloading Guide</a>.</li>
+  <li id="ref16"><a href="https://github.com/vllm-project/vllm-omni/blob/main/docs/user_guide/diffusion/cache_acceleration/teacache.md">vllm-omni TeaCache Guide</a>.</li>
+</ol>
+
+</body>
+</html>

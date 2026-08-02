@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HunyuanImage-3.0 架构分析报告｜统一 AR+DiT MoE 80B/13B 激活 · dim 4096/32头/head128/32层 · 64专家 top-8 · 交错2D-RoPE · VAE 32ch 空间16×/时间4× · 1024² · 核心变化：AR+DiT 单主干 / CoT-ratio 分辨率决策 / AR-KV 复用</title>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', flowchart: { useMaxWidth: true } });
+</script>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; line-height: 1.75; margin: 0 auto; max-width: 1120px; padding: 24px; color: #1f2937; background: #fff; }
+  h1 { border-bottom: 3px solid #1668dc; padding-bottom: 8px; }
+  h2 { border-bottom: 1px solid #d1d5db; padding-bottom: 6px; margin-top: 2.2em; }
+  h3 { color: #1668dc; margin-top: 1.6em; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.92em; }
+  th, td { border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #eef3fc; }
+  .diag-cap { font-size: 0.85em; color: #6b7280; text-align: center; margin: 8px 0 8px; }
+  .mermaid { text-align: center; }
+  code { background: #f3f4f6; padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
+  .ref-list li { margin-bottom: 6px; }
+  sup a { text-decoration: none; color: #1668dc; font-weight: 600; }
+  .note { font-size: 0.9em; color: #4b5563; background: #f9fafb; border-left: 3px solid #c5cbd2; padding: 8px 12px; margin: 12px 0; }
+  .subtitle { font-size: 0.95em; color: #4b5563; margin-top: -8px; }
+  .toc { list-style: none; padding-left: 0; }
+  .toc li { margin-bottom: 4px; }
+  .toc a { color: #1668dc; text-decoration: none; }
+  .toc ul { list-style: none; padding-left: 1.2em; margin: 2px 0 8px; }
+  .toc .toc-sub { font-size: 0.9em; }
+  .toc .toc-sub a { color: #4b5563; }
+  .spec-table { margin-bottom: 24px; }
+  .offline-hint { font-size: 0.85em; color: #9aa0a6; }
+</style>
+</head>
+<body>
+
+<h1>HunyuanImage-3.0 架构分析报告</h1>
+<p class="subtitle">统一 AR+DiT MoE · 80B 总参 / 13B 激活（64 专家 top-8 + 1 共享）· dim 4096 / 32 头 / head_dim 128 / 8 KV 头 / 32 层 · 交错 2D RoPE（mrope_section [0,32,32]）· 32 通道 3D VAE（空间 16× / 时间 4×）· 分辨率 1024² · 核心变化：AR+DiT 单主干权重复用 / CoT-ratio token 端到端分辨率决策 / AR→DiT KV 复用 / Instruct 版 CoT 推理与图编</p>
+<p class="offline-hint">提示：架构图由 Mermaid（CDN）渲染，离线打开时图不显示，正文与表格仍可读。</p>
+
+<h2 id="toc-title">目录</h2>
+<ul class="toc">
+<li><a href="#sec0">0. 模型介绍</a>
+  <ul>
+  <li class="toc-sub"><a href="#sec0-1">0.1 输入规格与序列长度</a></li>
+  </ul>
+</li>
+<li><a href="#sec1">1. 整体架构</a>
+  <ul>
+  <li class="toc-sub"><a href="#sec1-1">1.1 统一命名规格</a></li>
+  <li><a href="#sec1-2">1.2 全局规格</a></li>
+  <li><a href="#sec1-3">1.3 Shape 核算</a></li>
+  <li><a href="#sec1-4">1.4 AR+DiT 统一主干</a></li>
+  </ul>
+</li>
+<li><a href="#sec2">2. 关键模块</a>
+  <ul>
+  <li class="toc-sub"><a href="#sec2-1">2.1 共享 Transformer 主干（HunyuanImage3Model → Attention / MoE）</a></li>
+  <li><a href="#sec2-2">2.2 注意力掩码（Attention Mask / full_attn_spans）</a></li>
+  <li><a href="#sec2-3">2.3 注意力内部（HunYuanAttention / RoPE / ImageKVCacheManager）</a></li>
+  <li><a href="#sec2-4">2.4 MoE 稀疏专家块（HunYuanSparseMoeBlock）</a></li>
+  <li><a href="#sec2-5">2.5 AR 阶段（HunyuanImage3ForCausalMM）</a></li>
+  <li><a href="#sec2-6">2.6 AR→DiT 过渡（ar2diffusion 桥接）</a></li>
+  <li><a href="#sec2-7">2.7 SigLIP2 视觉编码器（Siglip2VisionTransformer / LightProjector）</a></li>
+  <li><a href="#sec2-8">2.8 VAE 编码器（AutoencoderKLConv3D Encoder）</a></li>
+  <li><a href="#sec2-9">2.9 VAE 解码器（AutoencoderKLConv3D Decoder）</a></li>
+  <li><a href="#sec2-10">2.10 系列差异（Base / Instruct / Instruct-Distil）</a></li>
+  </ul>
+</li>
+<li><a href="#sec3">3. 推理优化</a>
+  <ul>
+  <li class="toc-sub"><a href="#sec3-1">3.1 计算量与计算强度</a></li>
+  <li><a href="#sec3-2">3.2 多卡并行</a></li>
+  <li><a href="#sec3-3">3.3 低精量化</a></li>
+  <li><a href="#sec3-4">3.4 显存优化</a></li>
+  <li><a href="#sec3-5">3.5 FA / 稀疏注意力</a></li>
+  <li><a href="#sec3-6">3.6 少步蒸馏</a></li>
+  <li><a href="#sec3-7">3.7 融合算子</a></li>
+  <li><a href="#sec3-8">3.8 其他（模型特色）</a></li>
+  </ul>
+</li>
+<li><a href="#sec4">4. 性能与加速数据</a>
+  <ul>
+  <li class="toc-sub"><a href="#sec4-1">4.1 性能数据表</a></li>
+  <li><a href="#sec4-2">4.2 加速效果表</a></li>
+  </ul>
+</li>
+<li><a href="#sec5">5. 参考文献</a></li>
+</ul>
+
+<h2 id="sec0">0. 模型介绍</h2>
+<p>HunyuanImage-3.0 是腾讯混元开源的**原生多模态图像生成大模型**，以**统一自回归（AR）+ 扩散（DiT）框架**著称：同一个 32 层 MoE Transformer 主干既做 AR 自回归 token 生成（CoT 推理、提示词重写、分辨率决策），又做 DiT 流匹配去噪<sup><a href="#ref7">[7]</a></sup>，摆脱了此前基于纯 DiT 的图像生成范式<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref2">[2]</a></sup>。全模型 80B 总参 / 13B 激活（64 专家 top-8），是目前最大的开源图像生成 MoE<sup><a href="#ref1">[1]</a></sup>。Instruct 版新增思考推理（CoT Think）、提示词自动重写、图生图编辑与最多 3 图融合<sup><a href="#ref1">[1]</a></sup>。相比前代 HunyuanImage（纯 T2I 扩散）：① 引入统一 AR+DiT 单主干；② 扩展至 80B MoE；③ VAE 换为 32 通道 3D VAE（空间 16×/时间 4×）；④ 支持指令理解与图编<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref3">[3]</a></sup><sup><a href="#ref5">[5]</a></sup>。</p>
+
+<h3 id="sec0-1">0.1 输入规格与序列长度</h3>
+<table>
+<thead>
+<tr><th>输入</th><th>name: [dims] (values)</th><th>序列长度</th></tr>
+</thead>
+<tbody>
+<tr><td>AR 文本 token（prompt + 系统提示）</td><td>input_ids: [B,T] (1, L_text)</td><td>T = L_text（几十~几百）</td></tr>
+<tr><td>AR 生成 CoT / ratio token</td><td>cot: [B,T_c] (1, L_cot)</td><td>L_cot（max_tokens 8192）</td></tr>
+<tr><td>DiT 噪声潜变量</td><td>z: [B,C,H',W'] (1,32,64,64)</td><td>L = H'·W' = 64×64 = 4096</td></tr>
+<tr><td>DiT 图像 token（patch=1）</td><td>x: [B,L,C] (1,4096,4096)</td><td>L = (H/16)·(W/16) = 4096</td></tr>
+<tr><td>文本条件（同主干嵌入）</td><td>ctx: [B,T,C] (1, L_text, 4096)</td><td>T = L_text</td></tr>
+<tr><td>IT2I 参考图（SigLIP2）</td><td>cond: [B,P,C] (1, ≤1024, 4096)</td><td>P ≤ 1024 patches</td></tr>
+</tbody>
+</table>
+
+<h2 id="sec1">1. 整体架构</h2>
+<p>HunyuanImage-3.0 的管线（vllm-omni <code>HUNYUAN_IMAGE3_PIPELINE</code>）分两个 stage：**Stage 0（AR，<code>LLM_AR</code>）** 与 **Stage 1（DiT，<code>DIFFUSION</code>）**<sup><a href="#ref6">[6]</a></sup>。两者从同一 HF 检查点加载 <code>model.*</code> 权重，是**同一个 32 层 MoE Transformer 主干**的两种使用方式：AR 阶段自回归生成 CoT 文本与分辨率标记（<code>&lt;img_ratio_X&gt;</code>），DiT 阶段在同一主干上做流匹配去噪，并复用 AR 阶段的文本 KV cache（<code>ar2diffusion</code> 桥接 + <code>inject_ar_kv_into_layers</code>）。整体数据流见下图。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    TXT["prompt"] -->|"input_ids: [B,T] (1,L_text)"| ARSUB
+
+    subgraph ARSUB["AR_Stage0"]
+        direction TB
+        EMB["embed_tokens"] -->|"h: [B,T,C] (1,L_text,4096)"| ARL["HunyuanImage3Model"]
+        ARL -->|"h: [B,T,C] (1,L_text,4096)"| LMH["lm_head"]
+    end
+    LMH -->|"logits: [B,T,V] (1,L_text,133120)"| COT["cot"]
+    COT -->|"cot: [B,T_c] (1,L_cot)"| BR["ar2diffusion"]
+
+    subgraph DITSUB["DiT_Stage1"]
+        direction TB
+        PATCH["patch_embed"] -->|"x: [B,L,C] (1,4096,4096)"| DITL["HunyuanImage3Model"]
+        DITL -->|"h: [B,S,C] (1,4097,4096)"| FIN["final_layer"]
+    end
+    Z["z"] -->|"z: [B,C,H',W'] (1,32,64,64)"| PATCH
+    TS["timestep"] -->|"e: [B,1,C] (1,1,4096)"| DITL
+    BR -->|"cot+ratio+size"| DITSUB
+    FIN -->|"epsilon: [B,C,H',W'] (1,32,64,64)"| SCH["FlowMatchEuler"]
+    SCH -->|"z: [B,C,H',W'] (1,32,64,64)"| VDEC["vae_decode"]
+    VDEC -->|"image: [B,3,H,W] (1,3,1024,1024)"| OUT["image"]
+
+    ARKV["ar_kv"] -.->|"kv"| DITSUB
+    SIG["Siglip2VisionTransformer"] -.->|"cond: [B,P,C] (1,1024,4096)"| DITSUB
+
+    class ARL,DITL core;
+    class EMB,LMH,PATCH,FIN,SIG,VDEC key;
+    class TXT,COT,BR,Z,TS,SCH,OUT,ARKV aux;
+</div>
+<div class="diag-cap">图 1：HunyuanImage-3.0 整体数据流（T2I 1024×1024，50 步）。AR 子图（embed_tokens → HunyuanImage3Model → lm_head）与 DiT 子图（patch_embed → HunyuanImage3Model → final_layer）串联，共享同一 model.* 主干（§2.1 展开）；ar2diffusion 桥接（§2.6）；时间嵌入、AR-KV 注入、SigLIP2 条件为旁路。</div>
+<table>
+<tr><th colspan="3">算子变量（对应章节见括号）</th></tr>
+<tr><td>embed_tokens / lm_head（§2.1、§2.5）</td><td>(vocab) 133120, (dim) 4096; (in) 4096→(out) 133120</td><td>AR 输入/输出接口</td></tr>
+<tr><td>HunyuanImage3Model（§2.1）</td><td>(layers) 32, (dim) 4096, (heads) 32, (head_dim) 128, (experts) 64 top-8</td><td>= embed_tokens + 32×DecoderLayer + norm，AR/DiT 共用</td></tr>
+<tr><td>patch_embed / final_layer（§2.1）</td><td>(in) 32→1024→4096; (in) 4096→(out) 32</td><td>UNetDown / UNetUp</td></tr>
+<tr><td>ar2diffusion（§2.6）</td><td>(ratio) 37 桶, (marker) &lt;/recaption&gt;/&lt;/think&gt;</td><td>AR→DiT 桥接</td></tr>
+<tr><td>Siglip2VisionTransformer + LightProjector（§2.7）</td><td>(layers) 27, (dim) 1152, (heads) 16, (patch) 16; 1152→4096</td><td>IT2I 条件编码器</td></tr>
+<tr><td>vae_decode（§2.9）</td><td>(z) 32, (16×) 空间</td><td>AutoencoderKLConv3D Decoder</td></tr>
+<tr><td>FlowMatchEuler（§1.3）</td><td>(steps) 50, (shift) flow_shift</td><td>调度器</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>x / z / h</td><td>[1,4096,4096] / [1,32,64,64] / [1,4097,4096]</td><td>bf16</td></tr>
+<tr><td>logits / cot</td><td>[1,L_text,133120] / [1,L_cot]</td><td>fp32 / int64</td></tr>
+<tr><td>epsilon / image</td><td>[1,32,64,64] / [1,3,1024,1024]</td><td>fp32（clamp[-1,1]）</td></tr>
+<tr><td>e（时间嵌入）</td><td>[1,1,4096]</td><td>fp32（关键路径）</td></tr>
+</table>
+
+<h3 id="sec1-1">1.1 统一命名规格</h3>
+<table>
+<thead>
+<tr><th>符号</th><th>含义</th><th>示例值</th></tr>
+</thead>
+<tbody>
+<tr><td>B</td><td>batch</td><td>1</td></tr>
+<tr><td>T / T_c</td><td>文本 token 数 / AR 生成 token 数</td><td>L_text / L_cot</td></tr>
+<tr><td>C</td><td>隐藏维</td><td>4096</td></tr>
+<tr><td>L</td><td>图像 token 序列长度</td><td>4096（1024²）</td></tr>
+<tr><td>N</td><td>注意力头数</td><td>32</td></tr>
+<tr><td>S</td><td>注意力序列长度（Q 或 KV）</td><td>4097 / 4096 / L_text</td></tr>
+<tr><td>D</td><td>head_dim</td><td>128</td></tr>
+<tr><td>H,W / H',W'</td><td>像素 / 潜高宽</td><td>1024,1024 / 64,64</td></tr>
+<tr><td>P</td><td>视觉 patch 数（SigLIP2）</td><td>≤ 1024</td></tr>
+<tr><td>E</td><td>MoE 专家数 / top-k</td><td>64 / 8</td></tr>
+</tbody>
+</table>
+<p>边标注约定：`name: [symbolic-dims] (concrete-values)`（如 <code>x: [B,L,C] (1,4096,4096)</code>）；边与节点不标 dtype（dtype 见各图后规格表）。§0、§1、§2 使用完全相同的张量名与 shape。</p>
+
+<h3 id="sec1-2">1.2 全局规格</h3>
+<table>
+<thead>
+<tr><th style="width:24%">项目</th><th>HunyuanImage-3.0（Base / Instruct / Instruct-Distil）</th></tr>
+</thead>
+<tbody>
+<tr><td>参数规模</td><td>80B 总参 / 13B 激活<sup><a href="#ref1">[1]</a></sup>；64 路由专家 top-8 + 1 共享专家（<code>use_mixed_mlp_moe</code>）</td></tr>
+<tr><td>生成范式</td><td>统一 AR+DiT（同一主干）：AR 自回归 token + DiT 流匹配（velocity/噪声预测），FlowMatchEuler 一阶</td></tr>
+<tr><td>主干结构</td><td>32 层 MoE DecoderLayer：hidden 4096、32 头×128、8 KV 头、QK-Norm、交错 2D RoPE（mrope_section [0,32,32]）</td></tr>
+<tr><td>MoE</td><td>64 experts / top-8 / moe_intermediate 3072 / 1 共享专家 3072；router fp32</td></tr>
+<tr><td>Patchify</td><td>patch=1（每 latent 单元 1 token），UNetDown 32→1024→4096；无 3D Conv 切块</td></tr>
+<tr><td>位置编码</td><td>2D 交错 RoPE（build_2d_rope），文本线序 + 图像 2D 网格坐标，theta=10000</td></tr>
+<tr><td>文本编码</td><td>无独立文本塔——主干自身即 LLM（AR 内嵌）；IT2I 用 SigLIP2 + LightProjector</td></tr>
+<tr><td>图像编码（IT2I）</td><td>SigLIP2 27L/1152/16 头/patch16 → LightProjector 1152→4096→GELU→4096</td></tr>
+<tr><td>VAE</td><td>AutoencoderKLConv3D，z=32 通道，空间 16× / 时间 4×，block_out [128,256,512,1024,1024]，scaling 0.5627，DCAE space-to-depth</td></tr>
+<tr><td>分辨率 / 帧</td><td>1024×1024 基准；37 个分辨率桶（33 对角 + 4 额外）任意宽高比；单图</td></tr>
+<tr><td>采样步数</td><td>默认 50 步（FlowMatchEuler）；Instruct-Distil 推荐 8 步</td></tr>
+<tr><td>CFG</td><td>guidance_scale 5.0（默认）/ 2.5（测试）；顺序 CFG 或 CFG-parallel 2 卡</td></tr>
+<tr><td>精度</td><td>主干 bf16；fp32 关键路径（噪声/时间嵌入、MoE router、RoPE、VAE I/O、clamp）；fp16 VAE 编解码</td></tr>
+</tbody>
+</table>
+
+<h3 id="sec1-3">1.3 Shape 核算（T2I 1024×1024，B=1，50 步）</h3>
+<table>
+<thead>
+<tr><th>阶段</th><th>name: [dims] (values)</th><th>dtype</th><th>说明</th></tr>
+</thead>
+<tbody>
+<tr><td>AR 输入</td><td>input_ids: [B,T] (1, L_text)</td><td>int64</td><td>chat template + 系统提示</td></tr>
+<tr><td>AR 输出</td><td>cot: [B,T_c] (1, L_cot)</td><td>int64</td><td>CoT + &lt;img_size&gt; + &lt;img_ratio_X&gt;</td></tr>
+<tr><td>分辨率解析</td><td>ratio_index → ResolutionGroup</td><td>—</td><td>37 桶 → 1024×1024</td></tr>
+<tr><td>噪声潜变量</td><td>z: [B,C,H',W'] (1,32,64,64)</td><td>bf16</td><td>latent_channel=32，1024/16=64</td></tr>
+<tr><td>patchify</td><td>x: [B,L,C] (1,4096,4096)</td><td>bf16</td><td>L = 64×64 = 4096</td></tr>
+<tr><td>序列（每步 Q）</td><td>hidden: [B,S,C] (1,4097,4096)</td><td>bf16</td><td>1 timestep + 4096 图像</td></tr>
+<tr><td>Transformer</td><td>hidden: [B,S,C] (1,4097,4096)</td><td>bf16</td><td>32 层 MoE，每 token top-8</td></tr>
+<tr><td>final_layer</td><td>epsilon: [B,C,H',W'] (1,32,64,64)</td><td>fp32</td><td>UNetUp 4096→32</td></tr>
+<tr><td>调度器</td><td>z: [B,C,H',W'] (1,32,64,64)</td><td>bf16</td><td>50 步 Euler + CFG<sup><a href="#ref13">[13]</a></sup></td></tr>
+<tr><td>VAE 解码</td><td>image: [B,3,H,W] (1,3,1024,1024)</td><td>fp32</td><td>fp16 autocast，clamp[-1,1]</td></tr>
+</tbody>
+</table>
+<div class="note">token 数公式：图像 token L = (H/16/patch)·(W/16/patch) = (H/16)(W/16)（patch=1）；1024² → 64×64 = 4096 个图像 token + 1 个 timestep token。混合精度策略：主干 bf16，fp32 关键路径为噪声采样、时间/调制嵌入、MoE router、RoPE、VAE I/O、最终 clamp，详见 §3.3。</div>
+
+<h3 id="sec1-4">1.4 AR+DiT 统一主干</h3>
+<p>HunyuanImage-3.0 的核心设计是**同一份 <code>model.*</code> Transformer 权重同时承担 AR 与 DiT 两个角色**<sup><a href="#ref2">[2]</a></sup>。vllm-omni 中 AR 的 <code>HunyuanImage3ForCausalMM.model</code>（<code>HunyuanModel</code>）与 DiT 的 <code>HunyuanImage3Pipeline.model</code>（<code>HunyuanImage3Model</code>）均从 <code>model.*</code> 前缀加载权重，DiT 侧 <code>hf_to_vllm_mapper = {"model.": ""}</code> 复用完全相同层参数<sup><a href="#ref6">[6]</a></sup>。区别仅在接口：AR 走 <code>lm_head</code> 预测 token，DiT 走 <code>final_layer</code>(UNetUp) 预测速度场。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    W["model_weights"] -->|"model.*"| ARP["embed_tokens"]
+    W -->|"model.*"| DITP["embed_tokens"]
+    subgraph ARUSE["AR_use_Stage0"]
+        direction LR
+        ARP --> ARL["HunyuanImage3DecoderLayer ×32"] --> LM["lm_head"]
+    end
+    subgraph DITUSE["DiT_use_Stage1"]
+        direction LR
+        DITP --> DITL["HunyuanImage3DecoderLayer ×32"] --> FL["final_layer"]
+    end
+    LM -->|"cot: [B,T_c] (1,L_cot)"| BR["ar2diffusion"]
+    BR -.->|"cot_text+ar_kv"| DITL
+
+    class ARL,DITL core;
+    class LM,FL key;
+    class W,ARP,DITP,BR aux;
+</div>
+<div class="diag-cap">图 2：AR+DiT 统一主干。同一 `model.*` 权重在 AR 阶段做因果 token 预测、在 DiT 阶段做双向去噪；AR 产出的 CoT 文本及其 KV cache 传递到 DiT 作为条件。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>model_weights</td><td>(layers) 32, (dim) 4096, (experts) 64 top-8</td><td>model.* 前缀，AR/DiT 共享</td></tr>
+<tr><td>embed_tokens</td><td>(vocab) 133120, (dim) 4096</td><td>VocabParallelEmbedding</td></tr>
+<tr><td>lm_head</td><td>(in) 4096, (out) 133120</td><td>仅 AR 用</td></tr>
+<tr><td>final_layer</td><td>(in) 4096, (out) 32</td><td>仅 DiT 用（UNetUp）</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>logits</td><td>[1,L_cot,133120]</td><td>fp32</td></tr>
+<tr><td>epsilon</td><td>[1,32,64,64]</td><td>fp32</td></tr>
+<tr><td>hidden / x</td><td>[1,4097,4096] / [1,4096,4096]</td><td>bf16</td></tr>
+</table>
+
+<h2 id="sec2">2. 关键模块</h2>
+<p>按重要性顺序：共享 Transformer 主干（解码层、注意力内部 + 交错 2D RoPE + ImageKV 管理、MoE 稀疏专家）→ AR 阶段（token 轨迹 / stage-transition / ratio-restriction / AR→DiT 桥接）→ SigLIP2 视觉编码器 → VAE 编码器 → VAE 解码器。</p>
+
+<h3 id="sec2-1">2.1 共享 Transformer 主干（HunyuanImage3Model → 32×HunyuanImage3DecoderLayer → Attention / MoE）</h3>
+<p><code>HunyuanImage3Model</code><sup><a href="#ref6">[6]</a></sup> = <code>embed_tokens</code> + 32 层同构 <code>HunyuanImage3DecoderLayer</code> + <code>norm</code>(ln_f)，AR/DiT 共用。每层为 Pre-Norm 残差：<code>input_layernorm → self_attn → 残差 → post_attention_layernorm → mlp(MoE) → 残差</code>，分解到 <strong>HunYuanAttention</strong> 与 <strong>HunYuanSparseMoeBlock</strong> 两级。DiT 模式下图像 token 区域用双向 full-attention（非因果，<code>full_attn_spans</code> 记录 span），文本 token 为因果注意力；AR 模式下全部因果（掩码变体详见 §2.2）。图像 token 的 KV 由 <code>ImageKVCacheManager</code> 管理，支持首步缓存 prompt KV 与后续步复用。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [B,S,C] (1,4097,4096)"| LN1["RMSNorm"]
+    LN1 -->|"x: [B,S,C] (1,4097,4096)"| ATTN["HunYuanAttention"]
+    ATTN -->|"a: [B,S,C] (1,4097,4096)"| A1["add"]
+    X --> A1
+    A1 -->|"x: [B,S,C] (1,4097,4096)"| LN2["RMSNorm"]
+    LN2 -->|"x: [B,S,C] (1,4097,4096)"| MLP["HunYuanSparseMoeBlock"]
+    MLP -->|"m: [B,S,C] (1,4097,4096)"| A2["add"]
+    A1 --> A2
+    A2 -->|"y: [B,S,C] (1,4097,4096)"| N["RMSNorm"]
+    N -->|"h: [B,S,C] (1,4097,4096)"| O["hidden"]
+
+    POS["RoPE_2D"] -.-> ATTN
+    IMG["ImageKVCacheManager"] -.-> ATTN
+    KV["AR_KV"] -.->|"kv"| IMG
+
+    class ATTN,MLP core;
+    class N aux;
+    class X,LN1,A1,LN2,A2,Y,O,POS,IMG,KV aux;
+</div>
+<div class="diag-cap">图 3：HunyuanImage3Model 主干分解。x → RMSNorm(input) → HunYuanAttention → add → RMSNorm(post) → HunYuanSparseMoeBlock → add → RMSNorm(ln_f) → hidden，该解码层重复 ×32（embed_tokens 在主干前、norm 在 32 层后）；红色为 Attention + MoE 计算核心，RoPE_2D / ImageKVCacheManager（含 AR-KV 注入）为旁路直连。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>HunyuanImage3Model</td><td>(layers) 32, (dim) 4096, (heads) 32, (head_dim) 128, (kv_heads) 8</td><td>= embed_tokens + 32×DecoderLayer + norm</td></tr>
+<tr><td>HunYuanAttention</td><td>(qkv) 3×4096, (heads) 32, (kv_heads) 8, (head_dim) 128</td><td>QK-Norm + 交错 2D RoPE（图 5）</td></tr>
+<tr><td>HunYuanSparseMoeBlock</td><td>(experts) 64 top-8, (moe_inter) 3072, (shared) 1×3072</td><td>fp32 router（图 6）</td></tr>
+<tr><td>RMSNorm（input / post_attention / ln_f）</td><td>(dim) 4096, (eps) 1e-5</td><td>分别位于注意力前 / MoE 前 / 32 层后</td></tr>
+<tr><td>ImageKVCacheManager</td><td>(image_token_len) 4097, (scaling) 1/√128</td><td>首步缓存 + AR-KV 注入</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>x / y / h</td><td>[1,4097,4096]</td><td>bf16</td></tr>
+<tr><td>router logits</td><td>[1,4097,64]</td><td>fp32（关键路径）</td></tr>
+<tr><td>cos/sin</td><td>[1,4097,128]</td><td>fp32</td></tr>
+</table>
+
+<h3 id="sec2-2">2.2 注意力掩码（Attention Mask / full_attn_spans）</h3>
+<p>注意力掩码是本模型变数最多的部分：同一主干在不同阶段用不同的掩码构造。vllm-omni 在 <code>_prepare_attention_mask_for_generation</code>（<code>pipeline_hunyuan_image3.py:1438-1469</code>）生成 4D bool 掩码 <code>[B,1,S,S]</code>：先取 <code>tril</code>（文本 token 因果），再把图像 span（<code>gen_image_slices</code> + <code>joint_image_slices</code>）整块置 True（双向 full-attention），并记录 <code>full_attn_spans</code> 供注意力后端使用。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    S["tokens"] -->|"seq: [B,S] (1,4097)"| TRIL["tril"]
+    TRIL -->|"mask: [B,S,S] (1,4097,4097)"| SET["set_image_span"]
+    IS["image_slices"] -->|"gen+joint spans"| SET
+    SET -->|"mask: [B,1,S,S] (1,1,4097,4097)"| FA["image_attn"]
+    SET -->|"spans"| FS["full_attn_spans"]
+    FS -.-> FA
+
+    class FA core;
+    class TRIL,SET key;
+    class S,IS,FS aux;
+</div>
+<div class="diag-cap">图 4：注意力掩码构造。tril 文本因果 → 图像 span（gen_image_slices + joint_image_slices）置 True（双向 full-attn）→ [B,1,S,S] + full_attn_spans；掩码随 KV 复用截断（_truncate_reused_prefix、_shift_full_attn_spans）。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>tril</td><td>(seq) 4097, (diag) 0</td><td>文本/AR 因果基座</td></tr>
+<tr><td>set_image_span</td><td>(slices) gen_image_slices + joint_image_slices</td><td>图像 span 内全 True（双向 full-attn）</td></tr>
+<tr><td>full_attn_spans</td><td>(sort) 升序, (shift) 前缀截断后重排</td><td>供 FA 后端与 CFG/KV 复用</td></tr>
+<tr><td>mask variants</td><td>(AR) 全因果; (DiT) 前缀-LM; (CFG) 拆分 cond/uncond</td><td>is_mm_prefix_lm patch（patch.py）</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>mask</td><td>[1,1,4097,4097]</td><td>bool</td></tr>
+<tr><td>full_attn_spans</td><td>[n_img] × (start, stop)</td><td>int64</td></tr>
+</table>
+
+<h3 id="sec2-3">2.3 注意力内部（HunYuanAttention / 交错 2D RoPE / ImageKVCacheManager）</h3>
+<p>QKV 投影后，图像模式经 <code>image_rope2d_emb</code> 施加交错 2D RoPE（head_dim=128 分成 y/x 各 32 维，fp32 计算后转回 bf16）<sup><a href="#ref12">[12]</a></sup>，再 QK-Norm，最后进 <code>image_attn</code>（FlashAttention，causal=False）。<code>ImageKVCacheManager</code> 在首步缓存 prompt KV、后续步复用，并支持注入 AR 阶段 KV。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [B,S,C] (1,4097,4096)"| QKV["qkv_proj"]
+    QKV -->|"qkv: [B,S,3C] (1,4097,12288)"| SPLIT["split"]
+    SPLIT -->|"q: [B,N,S,D] (1,32,4097,128)"| ROT["RoPE_2D"]
+    SPLIT -->|"k: [B,N,S,D] (1,8,4097,128)"| ROT
+    SPLIT -->|"v: [B,N,S,D] (1,8,4097,128)"| ATT
+    ROT -->|"qk: [B,N,S,D] (1,32,4097,128)"| QN["RMSNorm"]
+    QN --> ATT["image_attn"]
+    ATT -->|"o: [B,N,S,D] (1,32,4097,128)"| OP["o_proj"]
+    OP -->|"y: [B,S,C] (1,4097,4096)"| Y["y"]
+
+    R2["build_2d_rope"] -.->|"cos_sin"| ROT
+    KV2["ImageKVCacheManager"] -.->|"kv"| ATT
+
+    class ATT core;
+    class QKV,OP key;
+    class X,SPLIT,ROT,QN,Y,R2,KV2 aux;
+</div>
+<div class="diag-cap">图 5：注意力内部。RoPE_2D（image_rope2d_emb，交错 2D RoPE，y/x 各 32 维，fp32）+ RMSNorm（QK-Norm，逐 head）+ FlashAttention；图像 KV 复用与 AR-KV 注入由 ImageKVCacheManager 承担（旁路直连虚线）。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>qkv_proj</td><td>(in) 4096, (out) 12288, (heads) 32, (kv_heads) 8, (head_dim) 128</td><td>QKVParallelLinear</td></tr>
+<tr><td>RoPE_2D（image_rope2d_emb）</td><td>(type) 交错2D, (theta) 10000, (split) y32/x32</td><td>build_2d_rope，fp32</td></tr>
+<tr><td>RMSNorm（QK-Norm）</td><td>(dim) 128, (eps) 1e-5</td><td>RMSNorm 逐 head，fp32 统计</td></tr>
+<tr><td>image_attn</td><td>(scale) 1/√128, (window) 全局</td><td>FlashAttention causal=False</td></tr>
+<tr><td>o_proj</td><td>(in) 4096, (out) 4096</td><td>RowParallelLinear</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>qkv / qk / o</td><td>[1,4097,12288] / [1,32,4097,128] / [1,32,4097,128]</td><td>bf16</td></tr>
+<tr><td>cos/sin（RoPE）</td><td>[1,4097,128]</td><td>fp32</td></tr>
+<tr><td>KV cache</td><td>[32]×[1,L,8,128]</td><td>bf16（可 fp8）</td></tr>
+</table>
+
+<h3 id="sec2-4">2.4 MoE 稀疏专家块（HunYuanSparseMoeBlock / HunyuanImage3SparseMoeBlock）</h3>
+<p>vllm-omni 用 <code>HunyuanImage3SparseMoeBlock</code> 把 router 从 bf16 改为 fp32（ReplicatedLinear 参数 fp32 + softmax/top-8 全程 fp32）以对齐 HF 参考实现<sup><a href="#ref6">[6]</a></sup>；每层 64 路由专家 top-8 + 1 共享专家（<code>use_mixed_mlp_moe</code>），经 <code>SharedFusedMoE</code> 执行<sup><a href="#ref10">[10]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [B,S,C] (1,4097,4096)"| GATE["gate"]
+    GATE -->|"logits: [B,S,E] (1,4097,64)"| ROUT["router"]
+    ROUT -->|"w+idx: [B,S,8]"| MOE["FusedMoE"]
+    MOE -->|"y: [B,S,C] (1,4097,4096)"| Y["y"]
+    SH["shared_mlp"] -->|"s: [B,S,C] (1,4097,4096)"| Y
+
+    class MOE core;
+    class GATE,ROUT,SH aux;
+    class X,Y aux;
+</div>
+<div class="diag-cap">图 6：MoE 专家块。router 在 fp32 下做 softmax/top-8（easy_topk 复刻），融合专家权重经 SharedFusedMoE 执行；另加 1 个共享专家 MLP。红色仅标专家计算，gate/router 为路由（灰）。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>gate</td><td>(in) 4096, (out) 64, (bias) False</td><td>ReplicatedLinear，fp32 参数</td></tr>
+<tr><td>router</td><td>(topk) 8, (renormalize) topk>1</td><td>softmax fp32 + easy_topk</td></tr>
+<tr><td>FusedMoE</td><td>(experts) 64, (moe_inter) 3072, (act) SiLU</td><td>gate_and_up / down 融合</td></tr>
+<tr><td>shared_mlp</td><td>(intermediate) 3072×1</td><td>use_mixed_mlp_moe</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>router logits / w</td><td>[1,4097,64] / [1,4097,8]</td><td>fp32（关键路径）</td></tr>
+<tr><td>y</td><td>[1,4097,4096]</td><td>bf16</td></tr>
+</table>
+
+<h3 id="sec2-5">2.5 AR 阶段（HunyuanImage3ForCausalMM：token 轨迹 / stage-transition）</h3>
+<p>AR 阶段是 <code>HunyuanImage3ForCausalMM</code> 用 vLLM 解码器自回归跑共享主干，配以三个定制逻辑：<strong>stage-transition 强制</strong>、<strong>ratio-restriction</strong>、<strong>交错 2D mRoPE 位置</strong><sup><a href="#ref11">[11]</a></sup>。它以 <code>is_comprehension=false</code>（生成模式）运行<sup><a href="#ref6">[6]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    S0["bos"] -->|"system_user"| S1["think"]
+    S1 -->|"think_end"| S2["recaption"]
+    S2 -->|"recaption_end"| S3["answer_boi_size"]
+    S3 -->|"ratio_restrict"| S4["img_ratio"]
+    S4 -->|"stop"| S5["eos"]
+    S4 -->|"cot: [B,T_c] (1,L_cot)"| BR["ar2diffusion"]
+
+    class BR key;
+    class S0,S1,S2,S3,S4,S5 aux;
+</div>
+<div class="diag-cap">图 7：AR token 轨迹（控制流/token 序列，非计算核心）。stage-transition：`</think>→[<recaption>]`、`</recaption>→[<answer><boi><img_size_*>]`；`<img_size>` 后 ratio-restriction 仅保留 37 个 ratio token 并强制 greedy；ratio token 后即停。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>stage_transitions</td><td>(</think>→recaption, </recaption>→answer+boi+img_size)</td><td>_get_forced_token 前缀匹配</td></tr>
+<tr><td>ratio_restriction</td><td>(range) 0..32 + 33..36, (mode) greedy</td><td>_apply_ratio_restriction</td></tr>
+<tr><td>mRoPE positions</td><td>(shape) [3,seq], (section) [0,32,32]</td><td>文本线序 / 图像 2D 网格</td></tr>
+<tr><td>HunyuanImage3RotaryEmbedding</td><td>(head_dim) 128, (theta) 10000</td><td>inv_freq[0::2]/[1::2] 交错</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>logits / sampled tokens</td><td>[1,L,133120] / [1,L]</td><td>fp32 / int64</td></tr>
+<tr><td>positions</td><td>[3,L_cot]</td><td>int64</td></tr>
+</table>
+
+<h3 id="sec2-6">2.6 AR→DiT 过渡（ar2diffusion 桥接）</h3>
+<p><code>ar2diffusion</code> 解析 AR 预测的 <code>&lt;img_ratio_X&gt;</code> token 得到目标分辨率（37 桶），把 CoT 文本截断于 <code>&lt;/recaption&gt;</code>/<code>&lt;/think&gt;</code> 后交给 DiT 的 prompt 构建器，并顺带转发 AR-KV（经连接器）。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    O["ar_output"] -->|"tokens: [B,T_c] (1,L_cot)"| EX["extract_ratio"]
+    O -->|"text"| TR["truncate_cot"]
+    EX -->|"ratio_idx"| RG["ResolutionGroup"]
+    RG -->|"hw: [B,H,W] (1,1024,1024)"| P["prompt_dict"]
+    TR -->|"cot_text"| P
+    P -->|"prompt+size+cot"| D2["DiT_input"]
+
+    class RG key;
+    class O,EX,TR,P,D2 aux;
+</div>
+<div class="diag-cap">图 8：AR→DiT 过渡。ratio_index → ResolutionGroup → 分辨率；CoT 截断；prompt dict 携带 cot_text + AR-KV。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>extract_ratio</td><td>(range) 37 桶 0..36</td><td>倒查 cumulative_token_ids</td></tr>
+<tr><td>ResolutionGroup</td><td>(base) 1024, (step) 64, (extra) 8</td><td>33 对角 + 4 额外</td></tr>
+<tr><td>truncate_cot</td><td>(marker) </recaption> / </think></td><td>保留闭合标签</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>tokens / ratio_idx</td><td>[1,L_cot] / scalar</td><td>int64</td></tr>
+</table>
+
+<h3 id="sec2-7">2.7 SigLIP2 视觉编码器（Siglip2VisionTransformer / LightProjector）</h3>
+<p>IT2I 参考图经 SigLIP2（27 层 / hidden 1152 / 16 头 / patch 16）编码为 ≤1024 个 patch token，位置嵌入按图像尺寸双线性插值；再经 <code>LightProjector</code>（mlp_gelu，1152→4096→GELU→4096）对齐主干 4096 维，经 <code>instantiate_vit_image_tokens</code> 注入序列<sup><a href="#ref14">[14]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    IMG["image"] -->|"img: [B,3,H,W] (1,3,1024,1024)"| PATCH["patch_embedding"]
+    PATCH -->|"p: [B,P,1152] (1,1024,1152)"| POS["pos_embed"]
+    POS -->|"p: [B,P,1152] (1,1024,1152)"| ENC["Siglip2VisionTransformer"]
+    ENC -->|"h: [B,P,1152] (1,1024,1152)"| LN["LayerNorm"]
+    LN -->|"h: [B,P,1152] (1,1024,1152)"| L1["Linear"]
+    L1 -->|"h: [B,P,4096] (1,1024,4096)"| GEL["GELU"]
+    GEL -->|"h: [B,P,4096] (1,1024,4096)"| L2["Linear"]
+    L2 -->|"cond: [B,P,C] (1,1024,4096)"| OUT["cond"]
+
+    class ENC,L1,GEL,L2 key;
+    class IMG,PATCH,POS,LN,OUT aux;
+</div>
+<div class="diag-cap">图 9：SigLIP2 视觉编码器 + LightProjector（mlp_gelu：Linear→GELU→Linear）。27 层 / 1152 / 16 头（head_dim 72）/ patch16；LightProjector 以算子序列展开，对齐主干 4096 维。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>patch_embedding</td><td>(in) 768, (out) 1152, (patch) 16</td><td>Linear 3·16·16</td></tr>
+<tr><td>pos_embed</td><td>(grid) 256→interp, (max) 1024</td><td>bilinear 插值</td></tr>
+<tr><td>Siglip2VisionTransformer</td><td>(layers) 27, (dim) 1152, (heads) 16, (head_dim) 72</td><td>pre-LN + GQA</td></tr>
+<tr><td>LightProjector</td><td>(in) 1152, (mid) 4096, (depth) 2</td><td>mlp_gelu = Linear→GELU→Linear</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>h / cond</td><td>[1,1024,1152] / [1,1024,4096]</td><td>bf16</td></tr>
+</table>
+
+<h3 id="sec2-8">2.8 VAE 编码器（AutoencoderKLConv3D Encoder，空间 16× / 时间 4×）</h3>
+<p>5 级通道 [128,256,512,1024,1024]，2 个 ResBlock/级；下采样用 DCAE space-to-depth（非 stride conv）：级 0/1 空间 down（1×2×2），级 2/3 空间+时间 down（2×2×2）→ 总压缩空间 16×、时间 4×；输出 64 通道 = mean 32 + logvar 32<sup><a href="#ref15">[15]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    IMG["image"] -->|"img: [B,3,T,H,W] (1,3,4,1024,1024)"| CI["Conv3d"]
+    CI -->|"h: [B,128,T,H,W] (1,128,4,1024,1024)"| ENC["Encoder"]
+    ENC -->|"h: [B,1024,1,64,64] (1,1024,1,64,64)"| CO["Conv3d"]
+    CO -->|"h: [B,64,1,64,64] (1,64,1,64,64)"| DG["gauss_sample"]
+    DG -->|"z: [B,C,H',W'] (1,32,64,64)"| Z["z"]
+
+    class ENC,CO,DG key;
+    class IMG,CI,Z aux;
+</div>
+<div class="diag-cap">图 10：VAE 编码器。Conv3d（conv_in 3→128）、Encoder（DCAE space-to-depth 下采样，级 0/1 空间、级 2/3 空间+时间）、Conv3d（conv_out 1024→64）；输出 mean/logvar 各 32 通道，gauss_sample 取均值并乘 scaling_factor。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>Conv3d（conv_in）</td><td>(in) 3, (out) 128, (k) 3</td><td>conv_in</td></tr>
+<tr><td>Encoder</td><td>(blocks) [128,256,512,1024,1024], (res/level) 2, (down) DCAE 16×/4×</td><td>level0-4</td></tr>
+<tr><td>Conv3d（conv_out）</td><td>(in) 1024, (out) 64</td><td>mean 32 + logvar 32</td></tr>
+<tr><td>gauss_sample</td><td>(z) 32, (scaling) 0.5627</td><td>latent_dist.sample + scale</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>img</td><td>[1,3,4,1024,1024]</td><td>fp32</td></tr>
+<tr><td>z</td><td>[1,32,64,64]</td><td>bf16</td></tr>
+<tr><td>VAE 统计量</td><td>—</td><td>fp32</td></tr>
+</table>
+
+<h3 id="sec2-9">2.9 VAE 解码器（AutoencoderKLConv3D Decoder / DistributedAutoencoderKLHunyuan）</h3>
+<p>解码器镜像编码器（DCAE space-to-depth 上采样）；<code>DistributedAutoencoderKLHunyuan</code> 提供 tile 切分/执行/合并与多卡广播；解码在 fp16 autocast 下执行。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    Z["z"] -->|"z: [B,C,H',W'] (1,32,64,64)"| CI["Conv3d"]
+    CI -->|"h: [B,1024,1,64,64] (1,1024,1,64,64)"| DEC["Decoder"]
+    DEC -->|"h: [B,128,1,1024,1024] (1,128,1,1024,1024)"| CO["Conv3d"]
+    CO -->|"image: [B,3,H,W] (1,3,1024,1024)"| OUT["image"]
+
+    T["tiling"] -.->|"tiles"| DEC
+
+    class DEC,CO key;
+    class Z,CI,OUT,T aux;
+</div>
+<div class="diag-cap">图 11：VAE 解码器。Conv3d（conv_in 32→1024 + repeat_interleave）、Decoder（DCAE 空间/时间上采样镜像）、Conv3d（conv_out 128→3 RGB）；DistributedAutoencoderKLHunyuan 提供 tile 分块与多卡广播（旁路直连）。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>Conv3d（conv_in）</td><td>(in) 32, (out) 1024</td><td>+ repeat_interleave</td></tr>
+<tr><td>Decoder</td><td>(blocks) [1024,1024,512,256,128], (res/level) 3</td><td>up 16× 空间 / 4× 时间</td></tr>
+<tr><td>Conv3d（conv_out）</td><td>(in) 128, (out) 3</td><td>RGB</td></tr>
+<tr><td>tiling</td><td>(overlap) 0.125, (dist) 多卡</td><td>tile_split/exec/merge</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>z / h</td><td>[1,32,64,64] / [1,1024,…]</td><td>bf16</td></tr>
+<tr><td>image</td><td>[1,3,1024,1024]</td><td>fp32（clamp[-1,1]）</td></tr>
+</table>
+
+<h3 id="sec2-10">2.10 系列差异（Base / Instruct / Instruct-Distil）</h3>
+<ul>
+<li><strong>结构</strong>：三者共用完全相同配置（32 层 64-expert MoE 主干、VAE、SigLIP2、ratio 桶、采样流程）；仅能力范围不同：Base 仅 T2I，Instruct 增加 CoT 思考/提示词重写/IT2I 图编/多图融合，Distil 为 Instruct 蒸馏版（8 步采样）<sup><a href="#ref1">[1]</a></sup>。</li>
+<li><strong>实现</strong>：vllm-omni 对三个检查点均走同一 <code>hunyuan_image_3_moe</code> 模型类型；DiT-only 用 <code>hunyuan_image3_dit.yaml</code>，AR-only 用 <code>hunyuan_image3_ar.yaml</code><sup><a href="#ref6">[6]</a></sup>。</li>
+<li><strong>bot_task</strong>：T2I 默认 <code>think</code>（思考→重写→生成），IT2I 默认 <code>think_recaption</code>；<code>vanilla</code> 直出无系统提示。</li>
+</ul>
+
+<h2 id="sec3">3. 推理优化</h2>
+
+<h3 id="sec3-1">3.1 计算量与计算强度（FLOPs 核算，T2I 1024²，B=1）</h3>
+<p>AR 与 DiT 共享同一 32 层 MoE 主干，逐算子 FLOPs 相同（C=4096，N=32，D=128，moe_inter=3072，top-8 + 1 共享 → ffn_eff=27648）；两阶段的差异在 <strong>S、注意力模式、前向次数与额外头部算子</strong>。先按关键模块给出算子级核算（DiT 稳态步 S=4097），再对比 AR/DiT 两阶段。</p>
+
+<table>
+<thead>
+<tr><th>关键模块</th><th>算子</th><th>类型</th><th>FLOPs 公式</th><th>DiT（S=4097）/层</th></tr>
+</thead>
+<tbody>
+<tr><td rowspan="12">HunyuanImage3DecoderLayer ×32</td><td>RMSNorm（input_layernorm）</td><td>向量</td><td>2·S·C</td><td>≈3.4e7</td></tr>
+<tr><td>qkv_proj</td><td>GEMM</td><td>2·S·3C·C = 6·S·C²</td><td>≈4.12e11</td></tr>
+<tr><td>RoPE_2D</td><td>向量</td><td>2·S·C</td><td>≈3.4e7</td></tr>
+<tr><td>RMSNorm（QK-Norm）</td><td>向量</td><td>2·S·C</td><td>≈3.4e7</td></tr>
+<tr><td>image_attn（FlashAttention）</td><td>已融合矩阵</td><td>DiT 4·N·S²·D；AR 每步 4·N·S_kv·D</td><td>≈2.75e11</td></tr>
+<tr><td>o_proj</td><td>GEMM</td><td>2·S·C²</td><td>≈1.37e11</td></tr>
+<tr><td>add（残差）</td><td>向量</td><td>S·C</td><td>≈1.7e7</td></tr>
+<tr><td>RMSNorm（post_attention）</td><td>向量</td><td>2·S·C</td><td>≈3.4e7</td></tr>
+<tr><td>gate（router）</td><td>GEMM</td><td>2·S·C·E（E=64）</td><td>≈2.1e9</td></tr>
+<tr><td>router（softmax+topk）</td><td>向量</td><td>~2·S·E</td><td>可忽略</td></tr>
+<tr><td>FusedMoE（top-8）</td><td>GEMM</td><td>4·S·C·8·moe_inter</td><td>≈1.65e12</td></tr>
+<tr><td>shared_mlp</td><td>GEMM</td><td>4·S·C·moe_inter</td><td>≈2.06e11</td></tr>
+<tr><td rowspan="3">头部（阶段特有）</td><td>lm_head（仅 AR）</td><td>GEMM</td><td>2·S·C·V（V=133120）</td><td>—</td></tr>
+<tr><td>final_layer（仅 DiT，UNetUp）</td><td>矩阵</td><td>ResBlock/Conv3d 4096→32</td><td>相对小</td></tr>
+<tr><td>patch_embed（仅 DiT，UNetDown）</td><td>矩阵</td><td>Conv3d/ResBlock 32→4096</td><td>相对小</td></tr>
+<tr><td>embed_tokens / ar2diffusion / ResolutionGroup</td><td>查表 / 宿主逻辑</td><td>—</td><td>忽略</td><td>忽略</td></tr>
+</tbody>
+</table>
+<p>DiT 单层合计 ≈ 4.12e11 + 1.37e11 + 2.75e11 + 1.65e12 + 2.06e11 + 2.1e9 ≈ <strong>2.68e12</strong>；占比：MoE 专家+共享 ≈ 69%（61.5%+7.7%）、投影 ≈ 20%（qkv 15.4% + o 5.1%）、注意力 ≈ 10%。32 层 → <strong>8.6e13 FLOPs/前向</strong>；50 步 × CFG 2 → <strong>8.6 PFLOPs</strong>（CFG-parallel 每卡 4.3 PFLOPs）。</p>
+
+<h4>3.1.1 AR 与 DiT 阶段差异核算</h4>
+<table>
+<thead>
+<tr><th>维度</th><th>AR（Stage0）</th><th>DiT（Stage1）</th></tr>
+</thead>
+<tbody>
+<tr><td>序列长度</td><td>prefill L_text（≈100）+ L_cot decode 步，每步 Q=1、KV 长度增长至 L_text+L_cot</td><td>每去噪步固定 S=4097（1 timestep + 4096 图像）</td></tr>
+<tr><td>注意力</td><td>因果 + KV cache：每步 4·N·S_kv·D（Q=1，线性于 KV 长）</td><td>双向 full-attn：4·N·S²·D（O(S²)）</td></tr>
+<tr><td>前向次数</td><td>1 prefill + L_cot 步（≈512）</td><td>50 步 × CFG 2（或 CFG-parallel 1）</td></tr>
+<tr><td>额外头部</td><td>lm_head（2·C·V ≈ 1.09e9/token）</td><td>final_layer（UNetUp，小）</td></tr>
+<tr><td>MoE/层</td><td>4·S·C·ffn_eff，S=1/token ≈ 4.5e8</td><td>S=4097 ≈ 1.86e12</td></tr>
+<tr><td>单步/单前向</td><td>≈ 32×(~5.9e8) + 1.09e9 ≈ 2.0e10/token</td><td>≈ 8.6e13/前向</td></tr>
+<tr><td>总 FLOPs</td><td>≈ 512 × 2.0e10 ≈ <strong>1.0e13（0.01 PFLOPs）</strong></td><td>≈ <strong>8.6e15（8.6 PFLOPs）</strong></td></tr>
+<tr><td>占比</td><td>≈0.1%</td><td>≈99.9%</td></tr>
+</tbody>
+</table>
+<p><strong>结论</strong>：两阶段共享同一 MoE 主干，MoE 专家 GEMM 在各自阶段都是主要算子；但 AR 是廉价的「规划/条件」阶段（Q=1 因果 + KV cache、lm_head 输出 token），DiT 固定 S=4097 双向 O(S²) × 100 前向占绝对主导（≈860×）。AR 每 token 的 MoE（≈4.5e8）与 lm_head（≈1.1e9）是其主要 GEMM，DiT 的 MoE 是最大算子。</p>
+<p><strong>算术强度与 Roofline：</strong>GEMM 权重复用强度 ≈ 2S/字节 = 2×4097/2 ≈ 4097 FLOPs/B（bf16），远超机器平衡点（H100 ≈ 989 TFLOPs/3.35 TB/s ≈ 295；RTX 4090 ≈ 165），故 DiT 主干为<strong>算力受限（compute-bound）</strong><sup><a href="#ref8">[8]</a></sup> → 优化重点是减 FLOPs（fp8、步数蒸馏、专家并行降每卡 MoE、序列并行降每卡 S² 注意力）；norm/调制/RoPE 等向量链为带宽受限。AR decode 每步 Q=1，其 GEMM 强度 ≈ 2C/字节 ≈ 4096 FLOPs/B 仍算力受限，但 lm_head（V=133120）是单步最大 GEMM。</p>
+
+<h3 id="sec3-2">3.2 多卡并行</h3>
+<table>
+<thead>
+<tr><th>策略</th><th>机制</th><th>通信量（近似公式，每前向）</th><th>HunyuanImage-3.0 估算</th></tr>
+</thead>
+<tbody>
+<tr><td>AR/DiT 分卡</td><td>Stage0 AR 与 Stage1 DiT 部署在不同 GPU 组，连接器传 KV</td><td>KV 量级</td><td>AR 2 卡 + DiT 2 卡（default）</td></tr>
+<tr><td>TP（张量并行）</td><td>QKV/O、MoE 投影按列/行切分</td><td>≈ L·2·(R−1)/R·B·S·H·c</td><td>R=2：≈ 32·2·(1/2)·4097·4096·2 ≈ 0.54 GB</td></tr>
+<tr><td>EP（专家并行）</td><td>64 专家分卡，token 路由交换</td><td>≈ L·B·S·H·c（路由交换）</td><td>enable_expert_parallel=true</td></tr>
+<tr><td>SP（序列并行）</td><td>Ulysses all-to-all head↔seq</td><td>≈ L·2·B·S·(Hn·Dh)·c</td><td>_sp_plan 支持；可组合</td></tr>
+<tr><td>CFG 并行</td><td>2 卡各跑 cond/uncond</td><td>pred all-gather</td><td>cfg_parallel_size=2</td></tr>
+<tr><td>PP（流水线）</td><td>层划分 + 微批</td><td>stage 边界激活</td><td>SupportsPP</td></tr>
+</tbody>
+</table>
+<p>选型分析：注意力 FLOPs ∝ S²、SP 通信 ∝ S → 算通比 ∝ S；HunyuanImage S 仅 4097，SP 收益有限，故默认 TP+EP。MoE FLOPs ∝ S·C·ffn、TP 通信 ∝ S·H → 算通比 ∝ ffn 大，TP 对 FFN 友好；EP 把 64 专家分散到多卡降低每卡权重。80B 权重（bf16 160GB）必须多卡分片（§3.4），这是 AR/DiT 各分 2 卡的动因<sup><a href="#ref16">[16]</a></sup>。</p>
+
+<h3 id="sec3-3">3.3 低精量化</h3>
+<ul>
+<li>主计算 <strong>bf16</strong>（去噪循环 autocast bf16）<sup><a href="#ref6">[6]</a></sup>。</li>
+<li><strong>fp32 关键路径</strong>：噪声初始化、时间嵌入 <code>timestep_emb/time_embed</code>、MoE router（<code>HunyuanImage3SparseMoeBlock</code> fp32 gate + softmax/topk）、RoPE 计算（fp32 后转回 bf16）、RMSNorm 统计、VAE I/O、最终 clamp。</li>
+<li><strong>fp16</strong>：VAE encode/decode 处于 fp16 autocast。</li>
+<li><strong>FP8 / NVFP4</strong>：XPU 平台 <code>quantization: fp8</code>；ModelOpt FP8 / 混合 FP8+NVFP4 预量化 checkpoint（vllm-omni 验证，§4）<sup><a href="#ref6">[6]</a></sup>。</li>
+<li>官方仓库 bf16 + FlashInfer MoE（社区优化）<sup><a href="#ref1">[1]</a></sup>。</li>
+</ul>
+
+<h3 id="sec3-4">3.4 显存优化</h3>
+<p>权重与激活估算（bf16 = 2 B/参；主算例 T2I 1024²）：</p>
+<table>
+<thead>
+<tr><th>场景</th><th>模型</th><th>精度</th><th>权重</th><th>激活峰值/层</th><th>合计参考</th></tr>
+</thead>
+<tbody>
+<tr><td>单卡（无法装载）</td><td>80B MoE</td><td>bf16</td><td>160 GB</td><td>MoE FFN 4097×27648×2 ≈ 0.23 GB；注意力 ≈0.14 GB（FA）</td><td>超出 80 GB 单卡</td></tr>
+<tr><td>TP2（DiT 单 stage）</td><td>80B MoE</td><td>bf16</td><td>80 GB/卡</td><td>≈0.23 GB</td><td>≈80+ GB（2×80 可跑，实测 2×B200 ≈96 GB/卡）</td></tr>
+<tr><td>TP4 + EP</td><td>80B MoE</td><td>bf16</td><td>40 GB/卡</td><td>≈0.23 GB</td><td>≈41 GB/卡（4×H100 精度验证配置）</td></tr>
+<tr><td>ModelOpt FP8</td><td>80B MoE</td><td>fp8 权重</td><td>80 GB/卡（TP2）</td><td>≈0.23 GB</td><td>实测 2×B200 ≈58 GB/卡</td></tr>
+<tr><td>混合 FP8/NVFP4</td><td>80B MoE</td><td>fp8+nvfp4</td><td>更小</td><td>≈0.23 GB</td><td>实测 2×B200 ≈42 GB/卡</td></tr>
+</tbody>
+</table>
+<p>官方/框架实现：1) <strong>AR-KV 复用</strong>：DiT 首步注入 AR 阶段 KV（<code>inject_ar_kv_into_layers</code>，按 <code>positive_reuse_len</code> 截断），避免重算 CoT 前缀<sup><a href="#ref6">[6]</a></sup>；2) 阶段间连接器（RDMA/共享内存）+ <code>kv_async_prefetch</code>；3) 分阶段 <code>gpu_memory_utilization</code>（0.95/0.9）+ <code>enforce_eager</code>；4) VAE 分块解码（spatial/temporal tiling + DistributedAutoencoderKL）；5) 负样本 CFG prefill 复用共享前缀；6) <code>cache-dit</code>（Pattern_4）去噪步间缓存。</p>
+
+<h3 id="sec3-5">3.5 FA / 稀疏注意力</h3>
+<ul>
+<li>框架 <code>Attention</code>（FlashAttention 后端）<sup><a href="#ref9">[9]</a></sup>，causal=False，softmax_scale=1/√128。</li>
+<li>图像 token 区域<strong>双向 full-attention</strong>（非局部窗口）；vllm-omni 通过 <code>patch.py</code> 把 <code>hunyuan_image_3_moe</code> 加入 <code>is_mm_prefix_lm</code> 启用前缀-LM 双向注意力；<code>full_attn_spans</code> 记录图像区 span<sup><a href="#ref6">[6]</a></sup>。</li>
+<li>无窗口/稀疏注意力能力（默认全局）；序列稀疏性仅来自 AR-KV 复用与 prompt 截断。</li>
+</ul>
+
+<h3 id="sec3-6">3.6 少步蒸馏</h3>
+<ul>
+<li><strong>官方多步求解器</strong>：<code>FlowMatchEulerDiscreteScheduler</code>（num_train_timesteps=1000，shift=flow_shift，exponential time shift），默认 50 步。</li>
+<li><strong>蒸馏模型</strong>：官方 <code>HunyuanImage-3.0-Instruct-Distil</code> 推荐 8 步采样<sup><a href="#ref4">[4]</a></sup>。</li>
+<li><strong>TeaCache</strong>：代码内置 TeaCache 触发路径（按 timestep 嵌入相对距离跳过前向）<sup><a href="#ref6">[6]</a></sup>。</li>
+</ul>
+
+<h3 id="sec3-7">3.7 融合算子（核心 MoE 解码层）</h3>
+<p>以 DiT 阶段为例（S=4097，C=4096，moe_inter=3072，top-8）算子分类：</p>
+<table>
+<thead>
+<tr><th>算子</th><th>类型</th><th>输入 shape</th><th>输出 shape</th><th>瓶颈</th></tr>
+</thead>
+<tbody>
+<tr><td>RMSNorm</td><td>向量</td><td>[4097,4096]</td><td>[4097,4096]</td><td>带宽</td></tr>
+<tr><td>QKV 投影（3×GEMM）</td><td>矩阵</td><td>[4097,4096] × [4096,12288]</td><td>[4097,12288]</td><td>算力</td></tr>
+<tr><td>QK-Norm + RoPE-2D</td><td>向量</td><td>[4097,32,128]</td><td>同左</td><td>带宽</td></tr>
+<tr><td>FlashAttention</td><td>已融合矩阵</td><td>q/k/v [4097,32,128]</td><td>[4097,32,128]</td><td>算力</td></tr>
+<tr><td>O 投影 + 残差</td><td>矩阵 + 向量</td><td>[4097,4096]</td><td>[4097,4096]</td><td>算力/带宽</td></tr>
+<tr><td>gate + router</td><td>矩阵 + 向量</td><td>[4097,4096] → [4097,64]</td><td>[4097,8]</td><td>算力（fp32）</td></tr>
+<tr><td>MoE gate_and_up + down</td><td>矩阵（top-8 × 2）</td><td>[4097,4096] × [4096,6144]</td><td>[4097,3072×8]</td><td>算力</td></tr>
+<tr><td>shared_mlp</td><td>矩阵</td><td>[4097,4096] × [4096,3072]</td><td>[4097,4096]</td><td>算力</td></tr>
+<tr><td>文本 K/V 投影</td><td>矩阵</td><td>[T,4096] × [4096,4096]</td><td>[T,4096]</td><td>算力（可缓存）</td></tr>
+</tbody>
+</table>
+<p>融合建议：1) <strong>QKV 单 GEMM</strong>：三投影拼 [4096,12288] 一次 kernel；2) <strong>GEMM+epilogue</strong>：O 投影把「残差」折进 epilogue，MoE 的 gate_and_up 已融合；3) <strong>向量链融合</strong>：norm → RoPE → FA prologue 合并；4) <strong>FlashAttention</strong> 已融合 QKᵀ+softmax+·V；5) <strong>文本 K/V 缓存</strong>：AR-KV 复用已实现（跨去噪步缓存文本 KV）<sup><a href="#ref6">[6]</a></sup>。每层约 10+ GEMM（算力受限）vs 10+ 向量算子（带宽受限）。</p>
+
+<h3 id="sec3-8">3.8 其他（模型特色）</h3>
+<ul>
+<li><strong>统一 AR+DiT 单主干</strong>：同一权重兼顾自回归 token 预测与扩散去噪，核心宣传特性<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref2">[2]</a></sup>。</li>
+<li><strong>最大开源图像 MoE</strong>：64 专家 / 80B 总参 / 13B 激活，稀疏激活降低每 token 计算<sup><a href="#ref1">[1]</a></sup>。</li>
+<li><strong>ratio-token 分辨率控制</strong>：AR 端到端决策分辨率（37 桶），支持任意宽高比与 <code>image_size="auto"</code>。</li>
+<li><strong>CoT Think / 提示词重写</strong>：Instruct 版把理解与推理融入生成流程（官方）<sup><a href="#ref1">[1]</a></sup>。</li>
+<li><strong>多图融合</strong>：最多 3 张条件图（SigLIP2 + VAE token 联合注入）。</li>
+<li><strong>AR-KV 复用</strong>：避免 DiT 重复计算文本前缀，降延迟与显存<sup><a href="#ref6">[6]</a></sup>。</li>
+</ul>
+
+<h2 id="sec4">4. 性能与加速数据</h2>
+<p>所有数字均标注来源与配置（分辨率/步数/精度/并发）；GPU 算力对比见 §3.1 的 Roofline 分析（本节约表不含算力表）。数据来自 vllm-omni recipe 实测<sup><a href="#ref6">[6]</a></sup> 与官方模型卡<sup><a href="#ref1">[1]</a></sup>。</p>
+
+<h3 id="sec4-1">4.1 性能数据表</h3>
+<table>
+<thead>
+<tr><th>模型</th><th>卡</th><th>分辨率 / 步数</th><th>配置</th><th>总时间（100 请求，并发16）</th><th>峰值显存</th><th>来源</th></tr>
+</thead>
+<tbody>
+<tr><td>HunyuanImage-3.0-Instruct（DiT）</td><td>2× B200</td><td>1024²，20 步</td><td>BF16，TP2，EP</td><td>70.729 s（P90 77.7）</td><td>191,920 MiB</td><td>recipe<sup><a href="#ref6">[6]</a></sup></td></tr>
+<tr><td>HunyuanImage-3.0-Instruct（DiT）</td><td>2× B200</td><td>1024²，20 步</td><td>ModelOpt FP8，TP2</td><td>58.603 s（P90 64.4）</td><td>115,816 MiB</td><td>recipe<sup><a href="#ref6">[6]</a></sup></td></tr>
+<tr><td>HunyuanImage-3.0-Instruct（DiT）</td><td>2× B200</td><td>1024²，20 步</td><td>混合 FP8/NVFP4，TP2</td><td>54.739 s（P90 60.2）</td><td>83,560 MiB</td><td>recipe<sup><a href="#ref6">[6]</a></sup></td></tr>
+<tr><td>HunyuanImage-3.0（Base）</td><td>≥3×80GB</td><td>—</td><td>官方推荐</td><td>—</td><td>—</td><td>model card<sup><a href="#ref1">[1]</a></sup></td></tr>
+<tr><td>HunyuanImage-3.0-Instruct</td><td>≥8×80GB</td><td>—</td><td>官方推荐（含 AR+DiT）</td><td>—</td><td>—</td><td>model card<sup><a href="#ref1">[1]</a></sup></td></tr>
+<tr><td>HunyuanImage-3.0-Instruct（DiT 精度验证）</td><td>4× H100</td><td>1024²，28 步</td><td>BF16，TP4，EP</td><td>GEBench type3/4 通过</td><td>—</td><td>recipe<sup><a href="#ref6">[6]</a></sup></td></tr>
+</tbody>
+</table>
+
+<h3 id="sec4-2">4.2 加速效果表</h3>
+<table>
+<thead>
+<tr><th>加速手段</th><th>前 → 后（时间 / 显存）</th><th>加速比 / 效果</th><th>属性</th><th>来源</th></tr>
+</thead>
+<tbody>
+<tr><td>ModelOpt FP8</td><td>70.7 s / 192 GB → 58.6 s / 116 GB</td><td>≈1.21× 时间，显存 −40%</td><td>社区 checkpoint（vllm-omni 验证）</td><td>recipe<sup><a href="#ref6">[6]</a></sup></td></tr>
+<tr><td>混合 FP8/NVFP4</td><td>70.7 s / 192 GB → 54.7 s / 84 GB</td><td>≈1.29× 时间，显存 −56%</td><td>社区 checkpoint</td><td>recipe<sup><a href="#ref6">[6]</a></sup></td></tr>
+<tr><td>Instruct-Distil 步蒸馏</td><td>50 步 → 8 步</td><td>≈6× 步数下降</td><td>官方权重</td><td>model card<sup><a href="#ref1">[1]</a></sup></td></tr>
+<tr><td>AR-KV 复用</td><td>DiT 重复计算文本 → 复用 AR KV</td><td>省 CoT 前缀前向</td><td>官方（vllm-omni）</td><td>recipe<sup><a href="#ref6">[6]</a></sup></td></tr>
+<tr><td>TP+EP 多卡</td><td>单卡无法装载 → 4×H100 TP4 可跑</td><td>权重分片 160→40 GB/卡</td><td>官方</td><td>recipe<sup><a href="#ref6">[6]</a></sup></td></tr>
+<tr><td>TeaCache</td><td>相邻步去噪前向跳过</td><td>步骤级缓存</td><td>官方（代码内置）</td><td>代码<sup><a href="#ref6">[6]</a></sup></td></tr>
+</tbody>
+</table>
+
+<div class="note">内存受限 vs 算力受限分析：主干 GEMM 算术强度 ≈4097 FLOPs/B，远超机器平衡（H100≈295、RTX 4090≈165，§3.1），为算力受限 → 主要靠减 FLOPs（fp8/NVFP4、步数蒸馏、EP 降每卡 MoE）而非提带宽；FlashAttention 消除 O(S²) 显存后，激活峰值由 MoE FFN 中间层（≈0.23 GB）主导，显存大头是 80B 权重（TP/EP 分片）。消费卡：FP8/NVFP4 + Distil 8 步组合可大幅降显存与耗时；数据中心卡：TP4+EP 分片 + CFG-parallel 并行 cond/uncond。</div>
+
+<h2 id="sec5">5. 参考文献</h2>
+<h3>官方资料</h3>
+<ol class="ref-list">
+<li id="ref1">腾讯混元，<em>HunyuanImage-3.0 Model Card / README</em>（80B/13B、统一 AR+DiT、Instruct-Distil、vLLM 支持）。https://huggingface.co/tencent/HunyuanImage-3.0-Instruct</li>
+<li id="ref2">Cao et al., <em>HunyuanImage 3.0 Technical Report</em>, arXiv:2509.23951, 2025。https://arxiv.org/abs/2509.23951</li>
+<li id="ref3">腾讯混元，<em>HunyuanImage-3.0 (Base T2I)</em>。https://huggingface.co/tencent/HunyuanImage-3.0</li>
+<li id="ref4">腾讯混元，<em>HunyuanImage-3.0-Instruct-Distil</em>（蒸馏版，8 步采样）。https://huggingface.co/tencent/HunyuanImage-3.0-Instruct-Distil</li>
+<li id="ref5">腾讯混元，<em>HunyuanImage-3.0 GitHub 仓库</em>（推理代码、vllm_infer）。https://github.com/Tencent-Hunyuan/HunyuanImage-3.0</li>
+</ol>
+<h3>底层技术论文</h3>
+<ol class="ref-list" start="6">
+<li id="ref6">vllm-project，<em>vllm-omni</em>（HunyuanImage3 两级管线、AR-KV 复用、分布式 VAE、recipe 实测）。https://github.com/vllm-project/vllm-omni</li>
+<li id="ref7">Lipman et al., <em>Flow Matching for Generative Modeling</em>, ICLR 2023。https://arxiv.org/abs/2210.02747</li>
+<li id="ref8">Peebles &amp; Xie, <em>Scalable Diffusion Models with Transformers</em>（DiT）。https://arxiv.org/abs/2212.09748</li>
+<li id="ref9">Dao et al., <em>FlashAttention: Fast and Memory-Efficient Exact Attention</em>, NeurIPS 2022。https://arxiv.org/abs/2205.14135</li>
+<li id="ref10">Fedus et al., <em>Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity</em>（MoE）。https://arxiv.org/abs/2101.03961</li>
+<li id="ref11">Peng et al., <em>Qwen2-VL: Enhancing Vision-Language Models' Perception of the World at Any Resolution</em>（mRoPE / 交错 3D 位置编码）。https://arxiv.org/abs/2409.12191</li>
+<li id="ref12">Su et al., <em>RoFormer: Enhanced Transformer with Rotary Position Embedding</em>（RoPE）。https://arxiv.org/abs/2104.09864</li>
+<li id="ref13">Ho &amp; Salimans, <em>Classifier-Free Diffusion Guidance</em>。https://arxiv.org/abs/2207.12598</li>
+</ol>
+<h3>开源组件与文档</h3>
+<ol class="ref-list" start="14">
+<li id="ref14">Google，<em>SigLIP 2</em>（视觉编码器）。https://huggingface.co/google/siglip2-base-patch16-512</li>
+<li id="ref15">Hugging Face diffusers，<em>AutoencoderKLConv3D</em>（32ch 3D VAE 参考实现）。https://huggingface.co/docs/diffusers</li>
+<li id="ref16">vLLM，<em>tensor / sequence / pipeline / expert parallel 文档</em>。https://docs.vllm.ai</li>
+</ol>
+
+</body>
+</html>

@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HunyuanVideo 架构分析报告</title>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', flowchart: { useMaxWidth: true, htmlLabels: true } });
+</script>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; line-height: 1.75; margin: 0 auto; max-width: 1120px; padding: 24px; color: #1f2937; background: #fff; }
+  h1 { border-bottom: 3px solid #1668dc; padding-bottom: 8px; margin-bottom: 4px; }
+  .subtitle { color: #4b5563; font-size: 0.95em; margin-top: 0; }
+  h2 { border-bottom: 1px solid #d1d5db; padding-bottom: 6px; margin-top: 2.2em; }
+  h3 { color: #1668dc; margin-top: 1.6em; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.9em; }
+  th, td { border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #eef3fc; }
+  .diag-cap { font-size: 0.85em; color: #6b7280; text-align: center; margin: 8px 0 6px; }
+  .mermaid { text-align: center; }
+  code { background: #f3f4f6; padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
+  .ref-list li { margin-bottom: 6px; }
+  sup a { text-decoration: none; color: #1668dc; font-weight: 600; }
+  .note { font-size: 0.9em; color: #4b5563; background: #f9fafb; border-left: 3px solid #c5cbd2; padding: 8px 12px; margin: 12px 0; }
+  .toc { background: #f9fafb; border: 1px solid #e5e7eb; padding: 12px 20px; border-radius: 6px; }
+  .toc a { text-decoration: none; color: #1668dc; }
+  .toc li { margin: 2px 0; }
+</style>
+</head>
+<body>
+
+<h1>HunyuanVideo 架构分析报告</h1>
+<p class="subtitle">13B 稠密（非 MoE）· dim 3072 / 24 头 / head_dim 128 · 20 双流 + 40 单流块 · 3D-VAE 4×8×8 (16ch) · 720×1280@129f · 核心变化：双流到单流混合主干 / MLLM 文本编码 + TokenRefiner / cfgdistill 引导蒸馏</p>
+<p>基于官方开源仓库 <code>Tencent-Hunyuan/HunyuanVideo</code> 逐行核算，结合技术报告 arXiv:2412.03603<sup><a href="#ref1">[1]</a></sup> 与 HuggingFace 模型卡<sup><a href="#ref3">[3]</a></sup>交叉验证。主算例：<strong>720×1280、129 帧、50 步</strong>（文生视频，cfgdistill 权重）。</p>
+<div class="note">离线打开本文件时 Mermaid 图不渲染（需联网加载 CDN），正文与表格仍可读。</div>
+
+<div class="toc">
+<h3 style="margin-top:0">目录</h3>
+<ol>
+<li><a href="#sec0">0. 模型介绍</a></li>
+<li><a href="#sec1">1. 整体架构</a></li>
+<li><a href="#sec2">2. 关键模块</a></li>
+<li><a href="#sec3">3. 推理优化</a></li>
+<li><a href="#sec4">4. 性能与加速数据</a></li>
+<li><a href="#sec5">5. 参考文献</a></li>
+</ol>
+</div>
+
+<h2 id="sec0">0. 模型介绍</h2>
+<p>腾讯混元团队 2024 年 12 月开源的中文文生视频基础模型<sup><a href="#ref1">[1]</a></sup>，属隐空间 Flow Matching 生成范式，由约 13B（稠密、非 MoE）参数的双流到单流 Transformer 主干、decoder-only 多模态大模型（MLLM）文本编码器（含 TokenRefiner）与 4×8×8 压缩的因果 3D VAE 构成，支持任意 8 对齐分辨率的图像-视频联合生成<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref2">[2]</a></sup>。相比同期开源模型的核心变化：1）以 MLLM 替代 T5-XXL/CLIP 作为主文本编码器，缓解图文对齐难度；2）全面采用 Full Attention + 3D RoPE 统一图像与视频；3）用含 GAN 损失的因果 3D VAE 提升重建精度<sup><a href="#ref1">[1]</a></sup>；4）官方内置 guidance 蒸馏（cfgdistill）、FP8 量化与 xDiT 多卡并行推理<sup><a href="#ref2">[2]</a></sup>。专业评估显示其综合表现（尤其运动质量）优于 Runway Gen-3、Luma 1.6 等闭源模型<sup><a href="#ref1">[1]</a></sup>。</p>
+
+<h4>输入规格与序列长度</h4>
+<table>
+<thead>
+<tr><th>输入</th><th>shape（符号 → 实值）</th><th>序列长度</th><th>说明</th></tr>
+</thead>
+<tbody>
+<tr><td>z_t（潜变量噪声）</td><td>[B,Cin,F',H',W'] → (1,16,33,90,160)</td><td>L = 33×45×80 = <strong>118800</strong></td><td>patchify 后 token 数；S = L+T = 119056</td></tr>
+<tr><td>text_h（MLLM 输出）</td><td>[B,T,Cte] → (1,256,4096)</td><td>T = 256（crop 指令前缀后）</td><td>TokenRefiner 输入</td></tr>
+<tr><td>context（Refiner 后）</td><td>[B,T,C] → (1,256,3072)</td><td>T = 256</td><td>逐 token 条件</td></tr>
+<tr><td>text_vec（CLIP-L）</td><td>[B,Cte2] → (1,768)</td><td>1（pooled）</td><td>全局语义 → 调制</td></tr>
+<tr><td>t（时间步）</td><td>[B] → (1)</td><td>1</td><td>0–1000</td></tr>
+<tr><td>cfg（引导强度）</td><td>[B] → (1)</td><td>1</td><td>cfgdistill：scale×1000</td></tr>
+</tbody>
+</table>
+<div class="note">此表不计入 §0 500 字限制；下文所有图（§1/§2）使用与此完全一致的张量名与 shape。</div>
+
+<h2 id="sec1">1. 整体架构</h2>
+<p>HunyuanVideo 是隐空间模型：像素视频经因果 3D VAE 压缩到 16 通道潜空间（时间 4×、空间 8×），文本经 MLLM + TokenRefiner 与 CLIP-L 编码为条件，主干对高斯噪声做 50 步 Flow Matching（Euler）去噪，最后经 3D VAE 解码器还原为视频<sup><a href="#ref1">[1]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    prompt["prompt"] --> TE["TextEncoder<br/>MLLM decoder-only"]
+    TE -->|"text_h: [B,T,Cte] (1,256,4096)"| REF["SingleTokenRefiner"]
+    REF -->|"context: [B,T,C] (1,256,3072)"| DIT
+    prompt --> CL["TextEncoder<br/>CLIP-L"]
+    CL -->|"text_vec: [B,Cte2] (1,768)"| DIT
+    t["t"] -->|"t: [B] (1)"| DIT
+    cfg["cfg"] -->|"cfg: [B] (1)"| DIT
+
+    z_t["z_t"] -->|"z_t: [B,Cin,F',H',W'] (1,16,33,90,160)"| DIT["HYVideoDiffusionTransformer<br/>20+40 blocks"]
+    DIT -->|"x: [B,Cin,F',H',W'] (1,16,33,90,160)"| SOL["FlowMatchDiscreteScheduler<br/>Euler step"]
+    SOL -.->|"loop 50x, z_t update"| z_t
+    SOL -->|"z_0: [B,Cin,F',H',W'] (1,16,33,90,160)"| DEC["AutoencoderKLCausal3D<br/>decoder"]
+    DEC -->|"video: [B,3,F,H,W] (1,3,129,720,1280)"| video["video"]
+    class DIT core;
+    class TE,REF,CL,DEC key;
+</div>
+<div class="diag-cap">图 1：整体推理流程（edge 为 name: [dims] (values)；dtype 见下方规格表）。总图仅对后文展开分析的模块上色：DiT 主干（红）、文本编码器与 VAE 解码器（蓝）；prompt/噪声/时间步/求解器/输出不着色。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>TextEncoder (MLLM)</td><td>(dim) 4096, (len) 256, (crop_start) 95, (skip_layer) 2</td><td>decoder-only LLM（causal attention）</td></tr>
+  <tr><td>SingleTokenRefiner</td><td>(depth) 2, (dim) 3072, (heads) 24</td><td>双向精化文本特征</td></tr>
+  <tr><td>TextEncoder (CLIP-L)</td><td>(dim) 768, (len) 77</td><td>pooler 输出全局向量</td></tr>
+  <tr><td>HYVideoDiffusionTransformer</td><td>(hidden) 3072, (heads) 24, (head_dim) 128, (ffn) 12288, (blocks) 20+40</td><td>双流 → 单流混合</td></tr>
+  <tr><td>FlowMatchDiscreteScheduler</td><td>(steps) 50, (shift) 7.0, (solver) euler, (reverse) True</td><td>flow matching，无 CFG 双前向（cfgdistill）</td></tr>
+  <tr><td>AutoencoderKLCausal3D</td><td>(stride) 4x8x8, (latent_ch) 16, (scaling) 0.476986</td><td>decoder 时空 tiling</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>z_t</td><td>[1,16,33,90,160]</td><td>fp16（初始噪声）→ 主干内 autocast bf16</td></tr>
+  <tr><td>x</td><td>[1,16,33,90,160]</td><td>bf16（velocity 预测，Euler 步上转 fp32）</td></tr>
+  <tr><td>context / text_vec</td><td>[1,256,3072] / [1,768]</td><td>bf16 / fp16</td></tr>
+  <tr><td>video</td><td>[1,3,129,720,1280]</td><td>fp32（clamp(x/2+0.5)→[0,1]）</td></tr>
+</table>
+
+<h3>1.1 统一命名规格</h3>
+<table>
+<thead>
+<tr><th>符号</th><th>含义</th><th>本报告值</th></tr>
+</thead>
+<tbody>
+<tr><td>B</td><td>batch</td><td>1</td></tr>
+<tr><td>T</td><td>文本 token 数</td><td>256</td></tr>
+<tr><td>C</td><td>DiT 隐藏维度 / 主干通道</td><td>3072</td></tr>
+<tr><td>Cte / Cte2</td><td>MLLM / CLIP 维度</td><td>4096 / 768</td></tr>
+<tr><td>Cin</td><td>潜变量通道</td><td>16</td></tr>
+<tr><td>L</td><td>视频 token 序列长度</td><td>118800</td></tr>
+<tr><td>S</td><td>注意力序列长度（= L + T）</td><td>119056</td></tr>
+<tr><td>N / D</td><td>attention 头数 / 头维度</td><td>24 / 128</td></tr>
+<tr><td>Ff</td><td>FFN 中间维度</td><td>12288</td></tr>
+<tr><td>F' / H' / W'</td><td>潜空间帧 / 高 / 宽</td><td>33 / 90 / 160</td></tr>
+<tr><td>F / H / W</td><td>像素帧 / 高 / 宽</td><td>129 / 720 / 1280</td></tr>
+<tr><td>Ft / Ht / Wt</td><td>VAE 分块 tile 尺寸</td><td>时间 16+1，空间 32×32（latent）</td></tr>
+</tbody>
+</table>
+<div class="note">边约定：<code>name: [symbolic-dims] (concrete-values)</code>，如 <code>context: [B,T,C] (1,256,3072)</code>。dtype 一律放规格表，不在图内。</div>
+
+<h3>1.2 全局规格</h3>
+<table>
+<thead>
+<tr><th style="width:24%">项目</th><th>HunyuanVideo（HYVideo-T/2-cfgdistill）</th></tr>
+</thead>
+<tbody>
+<tr><td>参数规模</td><td>≈ 12.8B（稠密、非 MoE，全量激活；双流 6.80B + 单流 5.66B + 嵌入/Refiner ≈ 0.3B）</td></tr>
+<tr><td>生成范式</td><td>Flow Matching（Rectified-flow，<code>--flow-reverse</code>），Euler 一阶，默认 50 步，shift=7.0</td></tr>
+<tr><td>主干结构</td><td>20 双流块 + 40 单流块；hidden 3072、24 头、head_dim 128、FFN 12288</td></tr>
+<tr><td>Patchify</td><td>Conv3d kernel/stride (1,2,2)，in/out 16 通道；unpatchify 用 einsum 还原</td></tr>
+<tr><td>位置编码</td><td>RoPE-3D，head_dim 128 分频段 (16,56,56)，theta=256，仅对图像 token 旋转</td></tr>
+<tr><td>文本编码</td><td>MLLM（hidden 4096，256 token）+ TokenRefiner（2 层）+ CLIP-L pooled 768</td></tr>
+<tr><td>VAE</td><td>3D Causal VAE，z=16 通道，压缩 4×8×8，scaling_factor=0.476986，block_out=[128,256,512,512]</td></tr>
+<tr><td>分辨率 / 帧</td><td>任意（高宽 8 整除、帧数 4n+1），默认 720×1280×129</td></tr>
+<tr><td>CFG</td><td>cfgdistill：嵌入式引导（embedded_cfg_scale=6.0），推理无负提示分支</td></tr>
+<tr><td>精度</td><td>DiT bf16 + autocast；VAE / 文本 fp16；可选官方 FP8 权重（省约 10GB）</td></tr>
+</tbody>
+</table>
+
+<h3>1.3 Shape 核算（720×1280、129 帧、batch=1）</h3>
+<table>
+<thead>
+<tr><th>阶段</th><th>Shape</th><th>dtype</th><th>说明</th></tr>
+</thead>
+<tbody>
+<tr><td>潜变量噪声</td><td>[1, 16, 33, 90, 160]</td><td>fp16</td><td>F'=(129−1)/4+1=33，H'=720/8=90，W'=1280/8=160</td></tr>
+<tr><td>Patchify 后</td><td>[1, 3072, 33, 45, 80]</td><td>bf16</td><td>Conv3d k/s=(1,2,2)</td></tr>
+<tr><td>图像 token</td><td>[1, 118800, 3072]</td><td>bf16</td><td>L = 33×45×80 = 118800</td></tr>
+<tr><td>文本 token（Refiner 后）</td><td>[1, 256, 3072]</td><td>bf16</td><td>4096 → 3072</td></tr>
+<tr><td>单流拼接</td><td>[1, 119056, 3072]</td><td>bf16</td><td>S = 118800 + 256</td></tr>
+<tr><td>Head 输出</td><td>[1, 118800, 64]</td><td>bf16</td><td>3072 → 16×1×2×2</td></tr>
+<tr><td>Unpatchify</td><td>[1, 16, 33, 90, 160]</td><td>bf16</td><td>einsum 还原</td></tr>
+<tr><td>VAE 解码</td><td>[3, 129, 720, 1280]</td><td>fp32</td><td>时空 tiling + blend</td></tr>
+</tbody>
+</table>
+<div class="note">token 公式：L=(F'/1)·(H'/2)·(W'/2)=33×45×80=118800，与推理时 freqs_cos.shape[0] 一致。混合精度策略（bf16 主计算 / fp32 关键路径）详见 §3.3。</div>
+
+<h2 id="sec2">2. 关键模块</h2>
+<p>按重要性顺序：DiT 主干（含双流块、单流块、注意力内部、调制）→ 文本条件（MLLM + CLIP-L + TokenRefiner）→ VAE 编码器 → VAE 解码器。</p>
+
+<h3>2.1 DiT 主干总览</h3>
+<p>主干 <code>HYVideoDiffusionTransformer</code> 为 SD3/Flux 风格双流到单流结构<sup><a href="#ref5">[5]</a></sup><sup><a href="#ref6">[6]</a></sup>：前 20 层双流块中图像与文本各自独立调制、独立 QKV/MLP，但共享联合自注意力；随后拼接送入 40 层单流块做多模态融合（并行 linear1/linear2，类似 Flux 单流块）。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    z_t["z_t"] -->|"z_t: [B,Cin,F',H',W'] (1,16,33,90,160)"| PE["patch_embedding"]
+    PE -->|"x: [B,L,C] (1,118800,3072)"| DB["MMDoubleStreamBlock<br/>x20"]
+    context["context"] -->|"context: [B,T,C] (1,256,3072)"| DB
+    DB -->|"img: [B,L,C] (1,118800,3072)<br/>txt: [B,T,C] (1,256,3072)"| CAT["cat"]
+    CAT -->|"x: [B,S,C] (1,119056,3072)"| SB["MMSingleStreamBlock<br/>x40"]
+    SB -->|"x: [B,L,C] (1,118800,3072)"| FL["final_layer<br/>adaLN + linear"]
+    FL -->|"x: [B,L,64] (1,118800,64)"| UP["unpatchify"]
+    UP -->|"x: [B,Cin,F',H',W'] (1,16,33,90,160)"| xout["x"]
+    AdaLN["AdaLN"] -.->|"e: [B,C] (1,3072)"| DB
+    AdaLN -.->|"e: [B,C] (1,3072)"| SB
+    AdaLN -.->|"e: [B,C] (1,3072)"| FL
+    class DB,SB core;
+    class PE,FL,UP key;
+    class z_t,context,CAT,xout,AdaLN aux;
+</div>
+<div class="diag-cap">图 2：DiT 主干数据流（主脊柱：patchify → 双流 → cat → 单流 → head → unpatchify；调制为侧旁路）。最终输出与输入同 shape，作为 velocity 预测。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>patch_embedding</td><td>(patch) (1,2,2), (in_ch) 16 → (out) 3072</td><td>Conv3d，k/s=(1,2,2)</td></tr>
+  <tr><td>MMDoubleStreamBlock</td><td>(depth) 20, (heads) 24, (head_dim) 128, (ffn) 12288, (qk_norm) RMSNorm</td><td>独立 img/txt 调制与 QKV/MLP</td></tr>
+  <tr><td>MMSingleStreamBlock</td><td>(depth) 40, (heads) 24, (head_dim) 128, (ffn) 12288</td><td>并行 linear1/linear2</td></tr>
+  <tr><td>final_layer</td><td>(in) 3072 → (out) 64 = 16·1·2·2</td><td>adaLN 2 通道 + Linear</td></tr>
+  <tr><td>unpatchify</td><td>einsum "nthwcopq→nctohpwq"</td><td>还原潜空间</td></tr>
+  <tr><td>AdaLN</td><td>factor 6/3/2 按块；e=(time_in+vector_in+guidance_in)</td><td>零初始化，见 §2.4 图 6</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x（双流/单流内）</td><td>[1,118800,3072] / [1,119056,3072]</td><td>bf16</td></tr>
+  <tr><td>context</td><td>[1,256,3072]</td><td>bf16</td></tr>
+  <tr><td>x（head 输出）</td><td>[1,118800,64]</td><td>bf16</td></tr>
+  <tr><td>e</td><td>[1,3072]</td><td>fp32（调制关键路径）</td></tr>
+</table>
+
+<div class="note">系列差异：仓库含 <code>HYVideo-T/2</code> 与 <code>HYVideo-T/2-cfgdistill</code> 两个配置，深度/维度完全相同；后者 <code>guidance_embed=True</code> 增加 guidance_in，把 CFG 强度并入调制向量。图生视频 HunyuanVideo-I2V 为独立开源仓库，基于本主干扩展条件输入，细节见其仓库。</div>
+
+<h3>2.2 双流块（MMDoubleStreamBlock）</h3>
+<p>每个双流块为图像、文本各维护一套 mod → norm → QKV → 注意力 → proj → norm → MLP 支路，调制均为 6 通道（shift/scale/gate × 2）。Q 与 K 先做 RMSNorm（QK-Norm）再进注意力；图像 token 施加 RoPE-3D，文本 token 不旋转。注意力阶段把 img/txt 的 q/k/v 拼接后一次计算（双向，cu_seqlens 仅屏蔽 padding）。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    img["img"] -->|"img: [B,L,C] (1,118800,3072)"| IN1["img_norm1"]
+    IN1 -->|"x: [B,L,C] (1,118800,3072)"| IQ["img_attn_qkv"]
+    txt["txt"] -->|"txt: [B,T,C] (1,256,3072)"| TN1["txt_norm1"]
+    TN1 -->|"x: [B,T,C] (1,256,3072)"| TQ["txt_attn_qkv"]
+    IQ -->|"q,k,v: [B,S,N,D] (1,119056,24,128)"| FA["flash_attention<br/>varlen"]
+    TQ -->|"q,k,v: [B,S,N,D] (1,119056,24,128)"| FA
+    FA -->|"o: [B,S,N,D] (1,119056,24,128)"| SPL["split"]
+    SPL -->|"o: [B,L,N,D] (1,118800,24,128)"| IP["img_attn_proj"]
+    SPL -->|"o: [B,T,N,D] (1,256,24,128)"| TP["txt_attn_proj"]
+    IP -->|"y: [B,L,C] (1,118800,3072)"| ADD1["add"]
+    img -.->|"img"| ADD1
+    ADD1 -->|"x: [B,L,C] (1,118800,3072)"| IN2["img_norm2"]
+    IN2 -->|"x: [B,L,C] (1,118800,3072)"| IML["img_mlp"]
+    IML -->|"y: [B,L,C] (1,118800,3072)"| ADD2["add"]
+    ADD1 -.->|"x"| ADD2
+    ADD2 -->|"img: [B,L,C] (1,118800,3072)"| img_out["img"]
+    TP -->|"y: [B,T,C] (1,256,3072)"| ADD3["add"]
+    txt -.->|"txt"| ADD3
+    ADD3 -->|"x: [B,T,C] (1,256,3072)"| TN2["txt_norm2"]
+    TN2 -->|"x: [B,T,C] (1,256,3072)"| TML["txt_mlp"]
+    TML -->|"y: [B,T,C] (1,256,3072)"| ADD4["add"]
+    ADD3 -.->|"x"| ADD4
+    ADD4 -->|"txt: [B,T,C] (1,256,3072)"| txt_out["txt"]
+    AdaLN["AdaLN<br/>modulate"] -.->|"e: [B,C] (1,3072)"| IN1
+    AdaLN -.->|"e"| IN2
+    AdaLN -.->|"e"| TN1
+    AdaLN -.->|"e"| TN2
+    class IQ,IP,IML,TQ,TP,TML,FA core;
+    class IN1,IN2,TN1,TN2,ADD1,ADD2,ADD3,ADD4,SPL,AdaLN aux;
+    class img,txt,img_out,txt_out aux;
+</div>
+<div class="diag-cap">图 3：双流块内部结构。调制输出 6 通道：mod1 用于注意力前、mod2 用于 MLP 前；gate 作用于残差分支（⊕）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>img_attn_qkv / txt_attn_qkv</td><td>(in) 3072 → (out) 9216, (bias) True</td><td>独立投影</td></tr>
+  <tr><td>qk_norm</td><td>(dim) 128, (eps) 1e-6, RMSNorm</td><td>q、k 各一个，逐 head</td></tr>
+  <tr><td>flash_attention</td><td>(heads) 24, (window) (-1,-1), (causal) False</td><td>cu_seqlens 屏蔽文本 padding</td></tr>
+  <tr><td>img_mlp / txt_mlp</td><td>(in) 3072 → (hidden) 12288 → (out) 3072, (act) gelu_tanh</td><td>两层 Linear</td></tr>
+  <tr><td>AdaLN</td><td>(factor) 6：shift/scale/gate ×2；e=(modulation+e).chunk(6)</td><td>norm(x)*(1+e1)+e0；x+y*e2；…</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>img / txt</td><td>[1,118800,3072] / [1,256,3072]</td><td>bf16</td></tr>
+  <tr><td>q,k,v / o</td><td>[1,119056,24,128]</td><td>bf16</td></tr>
+  <tr><td>e</td><td>[1,18432]（6×3072）</td><td>fp32（调制关键路径）</td></tr>
+</table>
+
+<h3>2.3 单流块（MMSingleStreamBlock）</h3>
+<p>单流块为 Flux 风格「并行 linear」结构：一次 <code>linear1</code> 同时产出 QKV 与 MLP 输入，注意力输出与激活后的 MLP 拼接后经 <code>linear2</code> 融合，单 3 通道调制（shift/scale/gate）。RoPE-3D 仍只作用于图像 token。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    x["x"] -->|"x: [B,S,C] (1,119056,3072)"| PN["pre_norm"]
+    PN -->|"x: [B,S,C] (1,119056,3072)"| L1["linear1<br/>QKV + MLP"]
+    L1 -->|"y: [B,S,3C+Ff] (1,119056,21504)"| SPL["split"]
+    SPL -->|"q,k,v: [B,S,N,D] (1,119056,24,128)"| QK["qk_norm"]
+    QK -->|"q,k,v: [B,S,N,D] (1,119056,24,128)"| FA["flash_attention<br/>varlen"]
+    SPL -->|"m: [B,S,Ff] (1,119056,12288)"| ACT["mlp_act"]
+    FA -->|"o: [B,S,N,D] (1,119056,24,128)"| CAT["cat"]
+    ACT -->|"m: [B,S,Ff] (1,119056,12288)"| CAT
+    CAT -->|"y: [B,S,C+Ff] (1,119056,15360)"| L2["linear2"]
+    L2 -->|"y: [B,S,C] (1,119056,3072)"| ADD["add"]
+    x -.->|"x"| ADD
+    ADD -->|"x: [B,S,C] (1,119056,3072)"| out["x"]
+    AdaLN["AdaLN<br/>modulate"] -.->|"e: [B,C] (1,3072)"| PN
+    class L1,L2,FA core;
+    class PN,QK,ACT,CAT,ADD,SPL,AdaLN aux;
+    class x,out aux;
+</div>
+<div class="diag-cap">图 4：单流块内部结构（并行 QKV + MLP，Flux 风格）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>linear1</td><td>(in) 3072 → (out) 21504 = 3·3072 + 12288</td><td>单 GEMM 出 QKV+MLP</td></tr>
+  <tr><td>qk_norm</td><td>(dim) 128, RMSNorm</td><td>q、k</td></tr>
+  <tr><td>flash_attention</td><td>(heads) 24, (causal) False</td><td>varlen，RoPE-3D 仅 img</td></tr>
+  <tr><td>mlp_act</td><td>(act) gelu_tanh</td><td>逐元素</td></tr>
+  <tr><td>linear2</td><td>(in) 15360 → (out) 3072</td><td>cat(attn, mlp) 后融合</td></tr>
+  <tr><td>AdaLN</td><td>(factor) 3：shift/scale/gate</td><td>norm(x)*(1+e1)+e0；x+y*e2</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x</td><td>[1,119056,3072]</td><td>bf16</td></tr>
+  <tr><td>q,k,v / o</td><td>[1,119056,24,128]</td><td>bf16</td></tr>
+  <tr><td>mlp</td><td>[1,119056,12288]</td><td>bf16</td></tr>
+  <tr><td>y（linear2 输出）</td><td>[1,119056,3072]</td><td>bf16</td></tr>
+</table>
+
+<h3>2.4 注意力内部与 RoPE-3D</h3>
+<p>所有注意力统一走 <code>attention()</code> 封装，默认 <code>mode="flash"</code> 用 <code>flash_attn_varlen_func</code>，cu_seqlens / max_seqlen 处理可变长度（文本 padding 被屏蔽）。RoPE-3D 频率按 rope_dim_list=[16,56,56] 把 head_dim=128 分成时间/高/宽三段，在 (T,H,W) 网格预计算 freqs_cos/sin ∈ [118800,128]，theta=256（较默认 10000 更小，适配长序列），多分辨率推理直接按当前 latent 尺寸生成，无需重训。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    qkv["qkv"] -->|"q,k,v: [B,S,N,D] (1,119056,24,128)"| QK["qk_norm<br/>RMSNorm (per-head)"]
+    QK -->|"q,k,v: [B,S,N,D] (1,119056,24,128)"| ROPE["rope"]
+    ROPE -->|"q,k,v: [B,S,N,D] (1,119056,24,128)"| FA["flash_attention<br/>varlen, causal=False"]
+    FA -->|"o: [B,S,N,D] (1,119056,24,128)"| out["out"]
+    class FA core;
+    class QK,ROPE,out aux;
+    class qkv aux;
+</div>
+<div class="diag-cap">图 5：注意力内部流程（QK-Norm + RoPE-3D + FlashAttention varlen）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>qk_norm</td><td>(dim) 128, (eps) 1e-6</td><td>RMSNorm，统计量 fp32</td></tr>
+  <tr><td>rope</td><td>(dim_split) (16,56,56), (theta) 256, (use_real) True</td><td>仅 img token；freqs_cos/sin [118800,128]</td></tr>
+  <tr><td>flash_attention</td><td>(scale) 1/√128, (causal) False, (window) (-1,-1)</td><td>flash_attn_varlen_func + cu_seqlens</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>q,k,v / o</td><td>[1,119056,24,128]</td><td>bf16</td></tr>
+  <tr><td>freqs_cos/sin</td><td>[118800,128]</td><td>fp32</td></tr>
+</table>
+
+<h3>2.5 调制向量合成</h3>
+<p>调制向量 <code>e</code> 由 <code>time_in(t)</code>（sinusoidal 256 → 3072）、<code>vector_in(text_vec)</code>（CLIP pooled → MLPEmbedder → 3072）、cfgdistill 下再加 <code>guidance_in(cfg×1000)</code> 三部分相加。该向量经每个块的 <code>ModulateDiT</code> 展开为各通道 shift/scale/gate，零初始化保证训练稳定。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    t["t"] -->|"t: [B] (1)"| TI["time_in"]
+    text_vec["text_vec"] -->|"text_vec: [B,Cte2] (1,768)"| VI["vector_in"]
+    cfg["cfg"] -->|"cfg: [B] (1)"| GI["guidance_in"]
+    TI -->|"e_t: [B,C] (1,3072)"| ADD["add"]
+    VI -->|"e_v: [B,C] (1,3072)"| ADD
+    GI -->|"e_g: [B,C] (1,3072)"| ADD
+    ADD -->|"e: [B,C] (1,3072)"| AD["AdaLN<br/>ModulateDiT"]
+    AD -->|"e6: [B,6C] (1,18432)<br/>e3: [B,3C] (1,9216)"| blocks["blocks"]
+    class TI,VI,GI,AD key;
+    class t,text_vec,cfg,ADD,blocks aux;
+</div>
+<div class="diag-cap">图 6：调制向量合成与 AdaLN 展开（双流 6 通道 / 单流 3 通道 / 末层 2 通道）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>time_in</td><td>(freq_dim) 256 → (out) 3072, sinusoidal</td><td>TimestepEmbedder</td></tr>
+  <tr><td>vector_in</td><td>(in) 768 → (out) 3072</td><td>MLPEmbedder（Silu）</td></tr>
+  <tr><td>guidance_in</td><td>(freq_dim) 256 → (out) 3072</td><td>cfgdistill 独有（guidance_embed=True）</td></tr>
+  <tr><td>ModulateDiT</td><td>(factor) 6 / 3 / 2 按块；零初始化</td><td>e=(modulation+e).chunk(factor)</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>e</td><td>[1,3072]</td><td>fp32（调制关键路径）</td></tr>
+  <tr><td>e6 / e3</td><td>[1,18432] / [1,9216]</td><td>fp32</td></tr>
+</table>
+
+<h3>2.6 文本条件：MLLM + CLIP-L + TokenRefiner</h3>
+<p>主文本编码器为 decoder-only 多模态 LLM（causal attention），按提示模板 <code>dit-llm-encode-video</code> 包裹并裁剪指令前缀（crop_start=95），取倒数第 2 层隐藏态（hidden_state_skip_layer=2）。因 causal 注意力与扩散常用的双向引导不一致，引入 <code>SingleTokenRefiner</code>（来源 LI-DiT<sup><a href="#ref9">[9]</a></sup>）：用「时间感知 + 上下文感知」表示做 adaLN 门控，经 2 层双向自注意力块精化文本特征。CLIP-L 的 pooler 输出作全局语义向量，仅参与调制。</p>
+
+<table>
+<thead>
+<tr><th>项</th><th>MLLM（text_encoder）</th><th>CLIP-L（text_encoder_2）</th></tr>
+</thead>
+<tbody>
+<tr><td>结构</td><td>decoder-only LLM（causal attention）</td><td>CLIP ViT-L/14 encoder</td></tr>
+<tr><td>隐藏维度</td><td>4096</td><td>768</td></tr>
+<tr><td>输入长度</td><td>256（max_length=256+crop 95）</td><td>77</td></tr>
+<tr><td>精度</td><td>fp16</td><td>fp16</td></tr>
+<tr><td>提示模板</td><td>dit-llm-encode-video（crop_start=95）</td><td>无</td></tr>
+<tr><td>下游用法</td><td>TokenRefiner → [1,256,3072] 逐 token 条件</td><td>pooled [1,768] → 调制</td></tr>
+</tbody>
+</table>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    text_h["text_h"] -->|"text_h: [B,T,Cte] (1,256,4096)"| IE["input_embedder"]
+    IE -->|"x: [B,T,C] (1,256,3072)"| RB["IndividualTokenRefinerBlock<br/>x2"]
+    RB -->|"context: [B,T,C] (1,256,3072)"| context["context"]
+    text_h -.->|"text_h"| CE["c_embedder"]
+    t["t"] -->|"t: [B] (1)"| TE["t_embedder"]
+    CE -->|"e_c: [B,C] (1,3072)"| ADD["add"]
+    TE -->|"e_t: [B,C] (1,3072)"| ADD
+    ADD -.->|"e: [B,C] (1,3072)"| RB
+    class IE,CE,TE,RB key;
+    class text_h,t,ADD,context aux;
+</div>
+<div class="diag-cap">图 7：SingleTokenRefiner 结构（把 causal 的 MLLM 特征精化为双向引导文本特征）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>input_embedder</td><td>(in) 4096 → (out) 3072</td><td>Linear</td></tr>
+  <tr><td>t_embedder</td><td>(freq_dim) 256 → (out) 3072</td><td>TimestepEmbedder</td></tr>
+  <tr><td>c_embedder</td><td>(in) 4096 → (out) 3072</td><td>masked mean + TextProjection</td></tr>
+  <tr><td>IndividualTokenRefinerBlock</td><td>(depth) 2, (heads) 24, self-attn 双向 mask</td><td>adaLN 门控（gate_msa/gate_mlp）</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>text_h</td><td>[1,256,4096]</td><td>fp16</td></tr>
+  <tr><td>context</td><td>[1,256,3072]</td><td>bf16</td></tr>
+  <tr><td>e</td><td>[1,3072]</td><td>fp32</td></tr>
+</table>
+
+<h3>2.7 3D VAE 编码器（EncoderCausal3D）</h3>
+<p>编码器全部使用 CausalConv3D（时间因果 padding），block_out=[128,256,512,512]：前 3 层下采样做空间 2×，其中第 1、2 层同时做时间 2×（时间压缩 4×=2×2，空间压缩 8×=2³），中间块含因果注意力。输出 2×16 通道 mean/logvar，经 quant_conv 与 DiagonalGaussian 采样得 16 通道潜变量。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    video["video"] -->|"video: [B,3,F,H,W] (1,3,129,720,1280)"| CI["conv_in"]
+    CI -->|"x: [B,128,F,H,W]"| D0["DownEncoderBlockCausal3D<br/>x4"]
+    D0 -->|"x: [B,512,F',H',W'] (1,512,33,90,160)"| MID["mid_block<br/>+ attention"]
+    MID -->|"x: [B,512,F',H',W'] (1,512,33,90,160)"| NO["norm_out"]
+    NO -->|"x: [B,512,F',H',W'] (1,512,33,90,160)"| CO["conv_out"]
+    CO -->|"moments: [B,2·Cin,F',H',W'] (1,32,33,90,160)"| Q["quant_conv"]
+    Q -->|"moments: [B,2·Cin,F',H',W'] (1,32,33,90,160)"| DG["DiagonalGaussian"]
+    DG -->|"z: [B,Cin,F',H',W'] (1,16,33,90,160)"| z["z"]
+    class CI,D0,MID,CO,Q,DG key;
+    class NO aux;
+    class video,z aux;
+</div>
+<div class="diag-cap">图 8：3D VAE 编码器（时间 4×、空间 8×、16 通道）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>conv_in</td><td>(in) 3 → (out) 128, CausalConv3d k3</td><td>时间因果 padding</td></tr>
+  <tr><td>DownEncoderBlockCausal3D</td><td>(channels) [128,256,512,512], (layers) 2</td><td>空间↓2 ×3，时间↓2 ×2</td></tr>
+  <tr><td>mid_block</td><td>(add_attention) True</td><td>Resnet + Attention(因果) + Resnet</td></tr>
+  <tr><td>conv_out</td><td>(in) 512 → (out) 32 (2×16)</td><td>double_z</td></tr>
+  <tr><td>quant_conv</td><td>1×1, 32→32</td><td>DiagonalGaussian: z=mean+std·ε</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>video</td><td>[1,3,129,720,1280]</td><td>fp16</td></tr>
+  <tr><td>z</td><td>[1,16,33,90,160]</td><td>fp16</td></tr>
+</table>
+
+<h3>2.8 3D VAE 解码器 + 时空分块（DecoderCausal3D）</h3>
+<p>解码器镜像编码器（卷积转最近邻插值 + 卷积上采样）。推理默认开启时空分块 tiling：时间按 16+1 帧潜变量切块、空间按 32×32 latent 切块，块间 25% 重叠并用线性 blend 消除接缝，使任意分辨率/时长长视频可在单卡解码<sup><a href="#ref12">[12]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    z["z"] -->|"z: [B,Cin,F',H',W'] (1,16,33,90,160)"| PQ["post_quant_conv"]
+    PQ -->|"z: [B,Cin,F',H',W'] (1,16,33,90,160)"| TILE["tiling<br/>temporal + spatial"]
+    TILE -->|"z_tile: [B,Cin,Ft,Ht,Wt]"| CI["conv_in"]
+    CI -->|"x: [B,512,F',H',W']"| MID["mid_block"]
+    MID -->|"x: [B,512,F',H',W']"| U["UpDecoderBlockCausal3D<br/>x4"]
+    U -->|"x: [B,128,F,H,W] (1,128,129,720,1280)"| NO["norm_out"]
+    NO -->|"x: [B,128,F,H,W] (1,128,129,720,1280)"| CO["conv_out"]
+    CO -->|"video: [B,3,F,H,W] (1,3,129,720,1280)"| video["video"]
+    class PQ,CI,MID,U,CO key;
+    class TILE,NO aux;
+    class z,video aux;
+</div>
+<div class="diag-cap">图 9：3D VAE 解码器与时空分块解码（tiling 训练时随机开关以对齐推理）。</div>
+
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>post_quant_conv</td><td>1×1, 16→16</td><td>—</td></tr>
+  <tr><td>tiling</td><td>(overlap) 0.25, (temporal tile) 16+1 latent 帧, (spatial tile) 32×32 latent</td><td>线性 blend 消除接缝</td></tr>
+  <tr><td>UpDecoderBlockCausal3D</td><td>(channels) 反转 [512,512,256,128], (layers) 3</td><td>空间↑2 ×3，时间↑2 ×2</td></tr>
+  <tr><td>conv_out</td><td>(in) 128 → (out) 3</td><td>→ [3,129,720,1280]</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>z</td><td>[1,16,33,90,160]</td><td>fp16（autocast）</td></tr>
+  <tr><td>video</td><td>[1,3,129,720,1280]</td><td>fp32（clamp(x/2+0.5)→[0,1]）</td></tr>
+</table>
+
+<h2 id="sec3">3. 推理优化</h2>
+
+<h3>3.1 计算量与计算强度（理论）</h3>
+<p>按 B=1、S=119056、C=3072、Ff=12288、N=24、D=128、L=118800、T=256 逐组件估算每次前向 FLOPs<sup><a href="#ref1">[1]</a></sup>：</p>
+<table>
+<thead>
+<tr><th>组件</th><th>FLOPs 公式</th><th>每层 FLOPs</th></tr>
+</thead>
+<tbody>
+<tr><td>双流 · img 注意力投影</td><td>4·(2·L·C²)</td><td>≈ 9.0e12</td></tr>
+<tr><td>双流 · img 注意力 QK·V</td><td>2·(2·N·L·S·D)</td><td>≈ 1.74e14</td></tr>
+<tr><td>双流 · txt 注意力+投影</td><td>4·(2·T·C²) + 2·(2·N·T·S·D)</td><td>≈ 3.9e11</td></tr>
+<tr><td>双流 · img/txt MLP</td><td>2·(2·L·C·Ff) + 2·(2·T·C·Ff)</td><td>≈ 1.80e13</td></tr>
+<tr><td>双流 · 调制</td><td>2×2·S·C·6C</td><td>≈ 1.35e13</td></tr>
+<tr><td><strong>双流块合计</strong></td><td>—</td><td><strong>≈ 2.15e14</strong>（×20 = 4.3e15）</td></tr>
+<tr><td>单流 · linear1 + linear2</td><td>2·S·C·(3C+Ff) + 2·S·(C+Ff)·C</td><td>≈ 2.70e13</td></tr>
+<tr><td>单流 · 注意力 QK·V</td><td>2·(2·N·S²·D)</td><td>≈ 1.74e14</td></tr>
+<tr><td><strong>单流块合计</strong></td><td>—</td><td><strong>≈ 2.08e14</strong>（×40 = 8.3e15）</td></tr>
+</tbody>
+</table>
+<p>每次前向 ≈ 20×2.15e14 + 40×2.08e14 ≈ <strong>1.26e16（12.6 PFLOPs）</strong>；50 步生成 ≈ 6.3e17 ≈ <strong>0.63 EFLOPs</strong>（cfgdistill 无 CFG 双前向）。注意力占比 ≈ 83%（S² 主导）。</p>
+<div class="note">计算强度：GEMM 权重重用 ≈ 2S/b ≈ 2×119056 ≈ <strong>2.4e5 FLOPs/字节</strong>（bf16），远超机器平衡（H100 ≈ 295、RTX 4090 ≈ 165）→ 判定 <strong>compute-bound</strong>，应优先降低 FLOPs（FP8、少步蒸馏、序列并行收缩每 rank 的 S² 注意力）。</div>
+
+<h3>3.2 多卡并行（官方 xDiT USP + 理论）</h3>
+<p>官方集成 xDiT 的统一序列并行（USP，Ulysses + Ring）<sup><a href="#ref11">[11]</a></sup><sup><a href="#ref16">[16]</a></sup>：<code>parallelize_transformer</code> 把 latent 按高/宽切 <code>ulysses_degree × ring_degree</code> 份，RoPE 频率同步切分，每块注意力替换为 <code>xFuserLongContextAttention</code>，输出端 all_gather 还原。官方实测 8×GPU 约 337.58s（相对单卡 1904.08s，5.64×）<sup><a href="#ref2">[2]</a></sup>。</p>
+<p><strong>理论</strong>（按 inference-theory 公式<sup><a href="#ref1">[1]</a></sup>）：Ulysses 每次前向全量通信 ≈ L·2·B·S·(N·D)·c ≈ 60·2·119056·3072·2 ≈ <strong>87.8 GB</strong>，每 rank ≈ 87.8/R（R=8 时 ≈ 11 GB）。注意力算力 ∝ S²、SP 通信 ∝ S → 比值 ∝ S，序列越长 SP 越优（本模型 S=119056 属超长序列）；对比 TP（通信 ∝ B·S·H，FFN 友好、延迟低）与 FSDP（通信 ∝ P·c，模型巨大时）。结论：长序列 → SP 正确选择；本模型官方仅提供序列并行（未切分权重）。</p>
+
+<h3>3.3 低精量化（官方）</h3>
+<p>主干默认 bf16 + <code>torch.autocast</code>（<code>--precision bf16</code>），VAE 与文本编码器 fp16。fp32 关键路径：time embedding 的 sinusoidal 频率、RMSNorm 统计量（<code>_norm(x.float())</code>）、RoPE 旋转（先 .float() 再转回）、Euler step 前 sample 上转 fp32、VAE 上采样 nearest 插值（不支持 bf16，临时转 fp32）。FP8：官方提供 e4m3 权重量化 + 每层 scale 映射文件，<code>--use-fp8</code> 加载，省约 10GB 显存；实现为「FP8 存储 + 反量化回原精度计算」（权重侧量化）<sup><a href="#ref2">[2]</a></sup>。社区另有 GGUF 量化与 ComfyUI FP8<sup><a href="#ref17">[17]</a></sup>。</p>
+
+<h3>3.4 显存优化（官方 + 理论）</h3>
+<p><strong>理论</strong>（B=1, S=119056, Ff=12288）：权重 12.8B×2B ≈ 25.6 GB（bf16），FP8 减半 ≈ 12.8 GB。激活峰值 = FFN 中间 B·S·Ff·c ≈ 119056·12288·2 ≈ <strong>2.93 GB/层</strong>；注意力（FlashAttention 无 O(S²)）≈ 4·B·S·C·c ≈ 2.93 GB。Ulysses R=8 使激活/注意力显存 /8，但权重不切分（仍 25.6 GB/卡）。</p>
+<table>
+<thead>
+<tr><th>场景</th><th>精度</th><th>权重</th><th>激活峰值</th><th>合计参考</th><th>依据</th></tr>
+</thead>
+<tbody>
+<tr><td>单卡无 offload（主干）</td><td>bf16</td><td>25.6 GB</td><td>~3 GB</td><td>~29 GB+</td><td>理论</td></tr>
+<tr><td>单卡官方实测（720p/129f）</td><td>bf16</td><td>—</td><td>—</td><td>60 GB</td><td>README<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>单卡官方实测（540p/129f）</td><td>bf16</td><td>—</td><td>—</td><td>45 GB</td><td>README<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>单卡 FP8 权重</td><td>fp8 权重</td><td>12.8 GB</td><td>~3 GB</td><td>−10 GB</td><td>官方<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>单卡 CPU offload</td><td>bf16</td><td>25.6 GB 驻留</td><td>~3 GB</td><td>速度换显存</td><td>官方<sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>多卡 Ulysses R=8</td><td>bf16</td><td>25.6 GB/卡</td><td>~0.4 GB/卡</td><td>瓶颈在权重</td><td>理论</td></tr>
+</tbody>
+</table>
+<p><strong>官方手段</strong>：<code>enable_sequential_cpu_offload</code> 按 text_encoder → text_encoder_2 → transformer → vae 顺序搬运（transformer 常驻）；VAE 时空分块 tiling（默认开）把大视频拆块解码；FP8 权重。<code>--use-cpu-offload</code> 与多卡并行互斥。</p>
+
+<h3>3.5 FA 稀疏（官方全注意力；社区稀疏）</h3>
+<p>主干全程 FlashAttention varlen（<code>flash_attn_varlen_func</code>），cu_seqlens 屏蔽文本 padding，窗口为全局（-1,-1）。官方无稀疏注意力；社区 FastVideo 提出滑动块注意力（Sliding Tile Attention）降低长序列开销<sup><a href="#ref17">[17]</a></sup>。</p>
+
+<h3>3.6 少步蒸馏（官方 guidance 蒸馏；社区步数蒸馏）</h3>
+<p>官方调度为 Euler 一阶 Flow Matching，默认 50 步、shift=7.0、flow-reverse；论文 §5 讨论推理步数减少与文本引导蒸馏<sup><a href="#ref1">[1]</a></sup>。官方发布 cfgdistill 变体：把 CFG 强度（cfg×1000）作调制输入，推理无负提示分支与双前向（embedded_cfg_scale=6.0），属 guidance 蒸馏而非步数蒸馏；官方未提供 step-distilled 权重。社区有 FastVideo 一致性蒸馏、TeaCache 缓存等<sup><a href="#ref17">[17]</a></sup>。</p>
+
+<h3>3.7 融合算子（理论）</h3>
+<p>以单流块（核心计算单元）为例的算子分类与融合分析（双流块同理，仅 img/txt 各一套）<sup><a href="#ref1">[1]</a></sup>：</p>
+<table>
+<thead>
+<tr><th>算子</th><th>类型</th><th>输入 → 输出</th><th>瓶颈</th></tr>
+</thead>
+<tbody>
+<tr><td>pre_norm (RMSNorm)</td><td>向量</td><td>[1,119056,3072] → 同</td><td>带宽</td></tr>
+<tr><td>linear1（QKV+MLP）</td><td>矩阵 GEMM</td><td>[1,119056,3072]×[3072,21504] → [1,119056,21504]</td><td>算力</td></tr>
+<tr><td>qk_norm (RMSNorm)</td><td>向量</td><td>[1,119056,24,128] → 同</td><td>带宽</td></tr>
+<tr><td>rope (RoPE-3D)</td><td>向量</td><td>[1,119056,24,128] → 同</td><td>带宽</td></tr>
+<tr><td>flash_attention</td><td>已融合矩阵</td><td>q,k,v [1,119056,24,128] → 同</td><td>算力/带宽</td></tr>
+<tr><td>mlp_act (gelu_tanh)</td><td>向量</td><td>[1,119056,12288] → 同</td><td>带宽</td></tr>
+<tr><td>linear2</td><td>矩阵 GEMM</td><td>[1,119056,15360]×[15360,3072] → [1,119056,3072]</td><td>算力</td></tr>
+<tr><td>residual + gate</td><td>向量</td><td>[1,119056,3072] → 同</td><td>带宽</td></tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr><th>融合建议</th><th>节省</th><th>说明</th></tr>
+</thead>
+<tbody>
+<tr><td>linear1 单 GEMM（QKV+MLP 合一）</td><td>2 次 kernel</td><td>代码天然已单 GEMM</td></tr>
+<tr><td>GEMM + epilogue（Linear+残差+gate）</td><td>HBM 往返</td><td>CUTLASS / cuBLASLt / Inductor</td></tr>
+<tr><td>向量链融合（norm→AdaLN→RoPE）</td><td>kernel 启动</td><td>逐元素合并为单 pass</td></tr>
+<tr><td>FlashAttention</td><td>已融合 QKᵀ+softmax+·V</td><td>官方已用</td></tr>
+<tr><td>文本 K/V 缓存</td><td>少重算 60×256×3072</td><td>context 跨去噪步固定</td></tr>
+</tbody>
+</table>
+<div class="note">结论：FlashAttention 官方已融合注意力主体；QKV 单 GEMM 与向量链融合属框架/自定义 kernel 机会（fp32 累加点在融合时需保留并最小化 fp32↔bf16 转换）。</div>
+
+<h3>3.8 其他（官方）</h3>
+<p>1) 13B 稠密 Full Attention 统一图/视频架构，任意分辨率/宽高比经 3D RoPE 直接外推，无需位置插值微调；2) 3D VAE 重建 PSNR ImageNet 33.14 / MCL-JCV 35.39，超 FLUX-VAE（32.70）<sup><a href="#ref1">[1]</a></sup>；3) Prompt 改写模型（Hunyuan-Large 微调，Normal/导演双模式）<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref2">[2]</a></sup>；4) 官方 Penguin Video 基准、FP8 权重、Diffusers<sup><a href="#ref4">[4]</a></sup> 与 ComfyUI<sup><a href="#ref17">[17]</a></sup> 集成。</p>
+
+<h2 id="sec4">4. 性能与加速数据</h2>
+
+<h3>4.1 性能数据表（官方）</h3>
+<table>
+<thead>
+<tr><th>模型</th><th>卡</th><th>分辨率/帧数</th><th>步数</th><th>配置</th><th>总时间</th><th>峰值显存</th><th>来源</th></tr>
+</thead>
+<tbody>
+<tr><td>HunyuanVideo</td><td>1×80G</td><td>720×1280×129</td><td>50</td><td>bf16</td><td>—</td><td>60 GB</td><td><sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>HunyuanVideo</td><td>1×80G</td><td>544×960×129</td><td>50</td><td>bf16</td><td>—</td><td>45 GB</td><td><sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>HunyuanVideo</td><td>1×GPU</td><td>1280×720×129</td><td>50</td><td>bf16</td><td>1904.08 s</td><td>—</td><td><sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>HunyuanVideo</td><td>2×GPU（xDiT USP）</td><td>1280×720×129</td><td>50</td><td>bf16</td><td>934.09 s</td><td>—</td><td><sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>HunyuanVideo</td><td>4×GPU（xDiT USP）</td><td>1280×720×129</td><td>50</td><td>bf16</td><td>514.08 s</td><td>—</td><td><sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>HunyuanVideo</td><td>8×GPU（xDiT USP）</td><td>1280×720×129</td><td>50</td><td>bf16</td><td>337.58 s</td><td>—</td><td><sup><a href="#ref2">[2]</a></sup></td></tr>
+<tr><td>HunyuanVideo</td><td>1×80G</td><td>720×1280×129</td><td>50</td><td>FP8 权重</td><td>—</td><td>−10 GB</td><td><sup><a href="#ref2">[2]</a></sup></td></tr>
+</tbody>
+</table>
+
+<h3>4.2 加速效果表（官方 / 社区）</h3>
+<table>
+<thead>
+<tr><th>加速手段</th><th>前 → 后（时间 / 显存）</th><th>加速比</th><th>适用</th><th>来源</th><th>官方/社区</th></tr>
+</thead>
+<tbody>
+<tr><td>xDiT USP 8 卡</td><td>1904.08 s → 337.58 s</td><td>5.64×</td><td>长序列视频</td><td><sup><a href="#ref2">[2]</a></sup></td><td>官方</td></tr>
+<tr><td>xDiT USP 4 卡</td><td>1904.08 s → 514.08 s</td><td>3.70×</td><td>长序列视频</td><td><sup><a href="#ref2">[2]</a></sup></td><td>官方</td></tr>
+<tr><td>xDiT USP 2 卡</td><td>1904.08 s → 934.09 s</td><td>2.04×</td><td>长序列视频</td><td><sup><a href="#ref2">[2]</a></sup></td><td>官方</td></tr>
+<tr><td>FP8 权重</td><td>显存 −10 GB</td><td>—</td><td>单卡</td><td><sup><a href="#ref2">[2]</a></sup></td><td>官方</td></tr>
+<tr><td>VAE 时空 tiling</td><td>不可跑 → 单卡可解码</td><td>—</td><td>长视频</td><td><sup><a href="#ref1">[1]</a></sup><sup><a href="#ref2">[2]</a></sup></td><td>官方</td></tr>
+<tr><td>CPU offload</td><td>显存下降（速度换显存）</td><td>—</td><td>单卡低显存</td><td><sup><a href="#ref2">[2]</a></sup></td><td>官方</td></tr>
+<tr><td>（社区）步蒸馏 / 缓存</td><td>少步 / 少重复计算</td><td>2–4×（社区）</td><td>社区模型</td><td><sup><a href="#ref17">[17]</a></sup></td><td>社区</td></tr>
+</tbody>
+</table>
+<div class="note">分析：主干为 compute-bound（见 §3.1），官方多卡加速 5.64×（8 卡）受 Ulysses 通信与 S² 注意力收缩限制，接近通信受限曲线；单卡 720p 峰值 60GB 表明消费级显卡需 offload / FP8 / 降分辨率。</div>
+
+<h2 id="sec5">5. 参考文献</h2>
+<h3>官方资料</h3>
+<ol class="ref-list">
+<li id="ref1">Kong, W., et al. "HunyuanVideo: A Systematic Framework For Large Video Generative Models." arXiv:2412.03603, 2024. <a href="https://arxiv.org/abs/2412.03603">https://arxiv.org/abs/2412.03603</a></li>
+<li id="ref2">Tencent-Hunyuan. "HunyuanVideo" 官方 GitHub 仓库（README / 推理文档）. <a href="https://github.com/Tencent-Hunyuan/HunyuanVideo">https://github.com/Tencent-Hunyuan/HunyuanVideo</a></li>
+<li id="ref3">Tencent-Hunyuan. "HunyuanVideo" Hugging Face 模型卡. <a href="https://huggingface.co/tencent/HunyuanVideo">https://huggingface.co/tencent/HunyuanVideo</a></li>
+<li id="ref4">Hugging Face. "HunyuanVideo" Diffusers Pipeline 文档. <a href="https://huggingface.co/docs/diffusers/main/api/pipelines/hunyuan_video">https://huggingface.co/docs/diffusers/main/api/pipelines/hunyuan_video</a></li>
+</ol>
+<h3>底层技术论文</h3>
+<ol class="ref-list" start="5">
+<li id="ref5">Esser, P., et al. "Scaling Rectified Flow Transformers for High-Resolution Image Synthesis." (SD3 / MMDiT) arXiv:2403.03206. <a href="https://arxiv.org/abs/2403.03206">https://arxiv.org/abs/2403.03206</a></li>
+<li id="ref6">Peebles, W., &amp; Xie, S. "Scalable Diffusion Models with Transformers." (DiT) arXiv:2212.09748. <a href="https://arxiv.org/abs/2212.09748">https://arxiv.org/abs/2212.09748</a></li>
+<li id="ref7">Su, J., et al. "RoFormer: Enhanced Transformer with Rotary Position Embedding." arXiv:2104.09864. <a href="https://arxiv.org/abs/2104.09864">https://arxiv.org/abs/2104.09864</a></li>
+<li id="ref8">Lipman, Y., et al. "Flow Matching for Generative Modeling." arXiv:2210.02747. <a href="https://arxiv.org/abs/2210.02747">https://arxiv.org/abs/2210.02747</a></li>
+<li id="ref9">Token Refiner 来源（LI-DiT，见代码注释）: arXiv:2406.11831. <a href="https://arxiv.org/abs/2406.11831">https://arxiv.org/abs/2406.11831</a></li>
+<li id="ref10">Zheng, Z., et al. "Open-Sora: Democratizing Efficient Video Production for All."（CausalConv3D / 3D VAE 相关）arXiv:2412.20404. <a href="https://arxiv.org/abs/2412.20404">https://arxiv.org/abs/2412.20404</a></li>
+<li id="ref11">Fang, J., et al. "Unified Sequence Parallelism for Sequence Transformers."（USP / xDiT）arXiv:2405.07719. <a href="https://arxiv.org/abs/2405.07719">https://arxiv.org/abs/2405.07719</a></li>
+<li id="ref12">Polyak, A., et al. "Movie Gen: A Cast of Media Foundation Models." arXiv:2410.13720. <a href="https://arxiv.org/abs/2410.13720">https://arxiv.org/abs/2410.13720</a></li>
+<li id="ref13">Dao, T. "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning." arXiv:2307.08691. <a href="https://arxiv.org/abs/2307.08691">https://arxiv.org/abs/2307.08691</a></li>
+</ol>
+<h3>开源组件与文档</h3>
+<ol class="ref-list" start="14">
+<li id="ref14">Dao-AILab. "flash-attention." <a href="https://github.com/Dao-AILab/flash-attention">https://github.com/Dao-AILab/flash-attention</a></li>
+<li id="ref15">Hugging Face. "diffusers." <a href="https://github.com/huggingface/diffusers">https://github.com/huggingface/diffusers</a></li>
+<li id="ref16">xDiT 项目. "xfuser." <a href="https://github.com/xdit-project/xDiT">https://github.com/xdit-project/xDiT</a></li>
+<li id="ref17">社区生态（ComfyUI-HunyuanVideoWrapper / FastVideo / TeaCache / GGUF 等），见官方 README「社区贡献」. <a href="https://github.com/Tencent-Hunyuan/HunyuanVideo">https://github.com/Tencent-Hunyuan/HunyuanVideo</a></li>
+</ol>
+
+</body>
+</html>

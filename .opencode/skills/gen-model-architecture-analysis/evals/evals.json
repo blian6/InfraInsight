@@ -1,0 +1,139 @@
+{
+  "skill_name": "gen-model-architecture-analysis",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "分析一下这个视频扩散模型仓库（Wan-Video/Wan2.2）的架构，产出一份中文的推理分析总结报告，包含整体架构和关键模块的架构图。架构图要求：节点第一行只用英文算子/模块名（重复结构标 ×N）、边标注 name:[dims] (values)（如 x: [B,L,C] (1,75600,5120)）、三色高亮（红=DiT 核心、蓝=关键模块、灰=非关键）、每图后附规格表（算子变量 + 张量 dtype）。先讲 DiT 主干再讲编码器和解码器。报告文件命名必须为 Wan2.2_Architecture_Report.html，标题含细节规格与核心变化点，顶部含目录。",
+      "expected_output": "生成 Wan2.2_Architecture_Report.html：固定结构 0-5（模型介绍含输入规格表 / 整体架构含统一命名规格 / 关键模块 DiT 优先 / 推理优化 3.1-3.8 / 性能与加速数据 / 参考文献）；标题含规格与核心变化点；顶部 ToC；所有 mermaid 图通过 validator 与 check_diagrams；每图后规格表。",
+      "assertions": [
+        { "name": "file-named-correctly", "text": "输出文件名 = Wan2.2_Architecture_Report.html", "passed": false, "evidence": "" },
+        { "name": "has-toc", "text": "顶部目录含 0-5 章节锚点", "passed": false, "evidence": "" },
+        { "name": "title-specs", "text": "标题/副标题含细节规格与核心变化点", "passed": false, "evidence": "" },
+        { "name": "edges-name-dims", "text": "mermaid 边用 name:[dims] (values)，图内无 dtype 词", "passed": false, "evidence": "" },
+        { "name": "spec-table-per-figure", "text": "每张图后均有规格表（算子变量 + 张量 dtype）", "passed": false, "evidence": "" },
+        { "name": "mermaid-valid", "text": "所有 mermaid 块通过 validate_mermaid.mjs + check_diagrams.mjs", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "把这套扩散模型的推理架构整理成一份分析文档，重点讲清楚数据格式是怎么变的——patchify 前后、VAE 编解码的 shape 变化（用 name:[dims] (values) 表达），以及 bf16/fp32 的关键路径。推理优化按 3.1 计算量与计算强度 / 3.2 多卡并行 / 3.3 低精量化 / 3.4 显存优化 / 3.5 FA稀疏 / 3.6 少步蒸馏 / 3.7 融合算子 / 3.8 其他 组织。",
+      "expected_output": "文档包含从代码逐行核算的 shape 数据流；推理优化使用 3.1-3.8 编号子节（含 FLOPs/计算强度、并行通信量、显存估算等理论分析）；区分官方仓库内置与社区方案；文件命名为 {模型名}_Architecture_Report.html。",
+      "assertions": [
+        { "name": "section-3-numbering", "text": "推理优化子节为 3.1-3.8", "passed": false, "evidence": "" },
+        { "name": "flops-intensity", "text": "3.1 含 FLOPs 分项与计算强度结论", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "I want to understand how this generative model works end to end. Please produce an architecture analysis report: overall pipeline diagram plus key-module breakdowns, edges annotated name:[dims] (values), backbone section first, per-figure spec tables, a table of contents, and cited references. Save as {模型名}_Architecture_Report.html.",
+      "expected_output": "English-requested Chinese (or bilingual) report: 0-5 sections, ToC, title with specs + core changes, English op-name diagrams with name:[dims] edges and per-figure spec tables, categorized references.",
+      "assertions": [
+        { "name": "backbone-first", "text": "关键模块从 DiT/主干开始，后为编码器/解码器", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 4,
+      "prompt": "分析这个扩散模型仓库的推理优化：先做 3.1 计算量与计算强度分析（各组件 FLOPs 与算术强度、判断 compute-bound 还是 memory-bound）；再评估不同多卡并行策略（FSDP/TP/SP/PP）的通信量与效率；给出不同场景与精度（bf16/fp8）下的显存估算；最后在参考文献前给出性能与加速数据章节（官方/社区性能数据表 + 加速效果表）。",
+      "expected_output": "推理优化 3.1-3.8：含 FLOPs 分项表与计算强度、并行通信量公式与选型、按场景/精度的显存估算、算子融合分析；§4 性能与加速数据含性能数据表与加速效果表（不含 GPU 算力/相对算力比表，除非用户要求），均标注来源与配置。",
+      "assertions": [
+        { "name": "no-gpu-ratio-table", "text": "§4 不含 GPU TFLOPS/相对算力比表", "passed": false, "evidence": "" },
+        { "name": "theory-included", "text": "§3 含 FLOPs/强度、并行通信量、显存估算、算子融合", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 5,
+      "prompt": "分析这个扩散模型核心 Transformer Block 的算子融合可能：把每个算子归类为矩阵运算（GEMM）还是向量/逐元素运算，给出各算子的输入输出 shape，并给出融合建议（QKV 合并成一个 GEMM、GELU 并进上一个 Linear 的 epilogue、norm+调制向量链合成、FlashAttention 已经融合了哪些）。放在推理优化的融合算子小节。",
+      "expected_output": "3.7 融合算子小节：算子分类表（算子/类型矩阵或向量/输入输出 shape/瓶颈）+ 融合建议表（QKV 单 GEMM、GEMM+epilogue、向量链融合、FA 已融合、文本 K/V 缓存）+ 结论（矩阵算子 compute-bound、向量算子 memory-bound）。",
+      "assertions": [
+        { "name": "op-taxonomy", "text": "融合算子含矩阵/向量分类与输入输出 shape", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 6,
+      "prompt": "分析 LTX-2（Lightricks/LTX-2）这种音频+视频双流扩散模型的架构，输出中文架构分析报告：整体流程 + 双流块关键模块图。要求双流（视频主脊柱 + 音频旁路）并排布局、边标注 name:[dims] (values)；不要把音频支路画成与主脊柱无连线的横向子图造成大面积空白。",
+      "expected_output": "HTML 报告含双流 DiT 关键模块图：视频主脊柱 + 音频旁路并排，用不可见连线对齐对应行；图中无孤立横向子图导致的大面积空白与内容缩小；节点与边标注 name:[dims] (values)；主干先于编码器/解码器讲解。",
+      "assertions": [
+        { "name": "dual-stream-layout", "text": "双流并排且无大面积空白", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 7,
+      "prompt": "为这个生成模型写架构分析报告时，请严格满足：输出文件名为 {模型名}_Architecture_Report.html；页面标题（<title>/<h1>+副标题）写明模型的细节规格（dim/头数/层数、MoE 参数量、VAE 压缩比、分辨率/fps）与核心变化点；顶部有目录（0-5 锚点）；每张架构图后跟一张规格表（算子变量 + 张量 dtype）；整体架构图中仅给后续会展开分析的模块上红/蓝色。",
+      "expected_output": "报告满足：文件名 {模型名}_Architecture_Report.html；标题含规格与核心变化点；顶部 ToC；每图后规格表；图1 仅展开模块上色；§0 输入规格表不计入 500 字。",
+      "assertions": [
+        { "name": "file-named", "text": "文件名 = {模型名}_Architecture_Report.html", "passed": false, "evidence": "" },
+        { "name": "toc-anchors", "text": "顶部目录含 #sec0-#sec5 锚点", "passed": false, "evidence": "" },
+        { "name": "overall-coloring", "text": "图1 仅后续展开模块上色，其余不上色", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 8,
+      "prompt": "分析 HunyuanImage-3.0（AR+DiT 统一主干，同一 model.* 权重既做 AR 自回归又做 DiT 去噪）这类多阶段生成模型的架构，输出整体架构图。要求：把 AR 与 DiT 各画成一个结构子图垂直串联（AR 子图内含 embed_tokens → DecoderLayer ×32 → lm_head，DiT 子图内含 patch_embed → DecoderLayer ×32 → final_layer）；关键模块名要与后续关键模块章节标题一一对应；整体图只给有专章的模块上红/蓝色。",
+      "expected_output": "整体架构图含两个结构子图（AR_Stage0 / DiT_Stage1）垂直串联，子图内有关键模块；关键模块名与 §2 章节标题/规格表一致；旁路条件节点不套子图。",
+      "assertions": [
+        { "name": "structural-subgraphs", "text": "整体图含两个结构子图垂直串联（stage 级）", "passed": false, "evidence": "" },
+        { "name": "modules-in-subgraph", "text": "每个 stage 子图内有关键模块节点（embed/head/patch_embed 等）", "passed": false, "evidence": "" },
+        { "name": "section-title-mapping", "text": "§2 章节标题含模块名，与整体图一致", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 9,
+      "prompt": "画这个模型的关键模块图（如解码层、注意力内部）。条件/注入节点（RoPE、KV cache 管理、tiling）不要包进脱离主脊的旁路子图（不要出现 subgraph attn_side / pos_kv / Injection 之类），而要画成主脊旁独立节点、用 -> 虚线直连所作用的算子。",
+      "expected_output": "所有关键模块图中无脱离主脊的旁路子图；RoPE/KV/tiling 等条件节点为主脊旁独立节点，虚线直连目标算子；图注注明旁路直连。",
+      "assertions": [
+        { "name": "no-detached-side-subgraph", "text": "无 subgraph *_side / *_kv 之类脱离主脊的旁路子图", "passed": false, "evidence": "" },
+        { "name": "side-node-dashed", "text": "条件/注入节点为独立节点且用 -.-> 虚线直连", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 10,
+      "prompt": "写架构分析报告时注意节点命名：模块只是固定算子序列的薄封装就直接用算子名——LightProjector 写成 Linear → GELU → Linear，QK_Norm 写成 RMSNorm，conv_in/conv_out 写成 Conv3d，DiagonalGaussian 写成 gauss_sample；真复合模块（DecoderLayer ×32、Attention、MoE、SigLIP2、VAE Encoder/Decoder）才保留模块名。core（红）只给 DiT 块计算（注意力/FFN/MoE 专家），token/控制流节点与路由一律灰。",
+      "expected_output": "图中薄封装节点用算子名（代码名放规格表括号）；core 仅限注意力/FFN/MoE 专家；token/控制流与 gate/router 为灰；无几乎全红的图。",
+      "assertions": [
+        { "name": "operator-name-priority", "text": "薄封装节点用算子名（RMSNorm/Conv3d/Linear→GELU→Linear 等），代码名在规格表", "passed": false, "evidence": "" },
+        { "name": "core-only-compute", "text": "core(红) 仅注意力/FFN/MoE 专家；token/控制流与路由为灰", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 11,
+      "prompt": "分析这个 AR+DiT 统一主干模型（同一 model.* 主干既做 AR 自回归又做 DiT 去噪）的推理优化 3.1 计算量与计算强度：FLOPs 表要按关键模块名组织（模块 → 算子清单 → 单算子 FLOPs → 值，如 RMSNorm/qkv_proj/RoPE_2D/flash_attention/o_proj/gate/router/FusedMoE/shared_mlp），并分别核算 AR 阶段（decode Q=1、因果 + KV cache、lm_head）与 DiT 阶段（固定 S、双向 O(S²)、final_layer）再求和，说明哪个阶段主导；给出算术强度与 compute-bound/memory-bound 结论。",
+      "expected_output": "§3.1 含按关键模块名组织的算子级 FLOPs 表；AR 与 DiT 分阶段核算（S/注意力模式/前向次数/lm_head vs final_layer 差异）并给出占比；算术强度与 roofline 结论；无 GPU 算力/相对算力比表。",
+      "assertions": [
+        { "name": "module-driven-flops", "text": "FLOPs 表按关键模块名组织（模块→算子清单→单算子 FLOPs→值）", "passed": false, "evidence": "" },
+        { "name": "multi-stage-accounting", "text": "AR 与 DiT 分阶段核算（S/注意力模式/前向次数/阶段特有头部 lm_head vs final_layer）并给出主导阶段", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 12,
+      "prompt": "分析 HunyuanImage-3.0（统一 AR+DiT 主干）的架构报告时注意：整体架构图中主干节点直接用容器模块名 HunyuanImage3Model（embed_tokens → HunyuanImage3Model → lm_head，DiT 侧 patch_embed → HunyuanImage3Model → final_layer），不要提前展开内层 DecoderLayer；关键模块章节把容器总览与单层分解合并为一张图（展开一层 DecoderLayer 标 ×32，分解到 Attention 与 MoE），避免两张近乎重复的图。注意力部分除 QKV→RoPE→QK-Norm→FlashAttention 数据流外，需设独立『注意力掩码』小节：4D bool 掩码 [B,1,S,S]（tril 文本因果 + 图像 span 置 True 双向 full + full_attn_spans）、掩码变体（AR 全因果 / DiT 前缀-LM / CFG 拆分）、KV 复用截断联动。",
+      "expected_output": "整体图用容器模块名 HunyuanImage3Model；关键模块节合并为一张主干分解图（×32、Attention+MoE 两级）；注意力部分含独立注意力掩码小节（构造、变体、KV 截断）。",
+      "assertions": [
+        { "name": "container-name-overall", "text": "整体图主干节点用容器模块名（如 HunyuanImage3Model），未提前展开 DecoderLayer", "passed": false, "evidence": "" },
+        { "name": "merged-backbone-figure", "text": "关键模块节把容器总览与单层分解合并为一张图（×32，分解到 Attention/MoE），无两张重复图", "passed": false, "evidence": "" },
+        { "name": "attention-mask-section", "text": "含独立注意力掩码小节（构造/掩码变体 AR-causal vs DiT-prefix-LM vs CFG/KV 截断）", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    },
+    {
+      "id": 13,
+      "prompt": "分析这个生成模型（如 HunyuanImage-3.0）的架构报告时，关键模块部分要含 RoPE 分析：先判断模型是否专门提及了 RoPE——tech report/论文/模型卡显式描述了定制 RoPE 设计，或代码含非标准 RoPE 模块（build_2d_rope / CachedRoPE / image_rope2d_emb / rope3d，或 rope_type / rope_theta / base_rescale_factor 配置）。若专门提及，则给 RoPE 独立小节深挖：变体（1D/2D/3D、旋转模式）、频率计算（theta、n_elem//4 每轴对、base_rescale_factor）、位置网格（文本顺序 pos vs 图像 2D 网格 beta_y/beta_x）、应用（仅 q/k、rotate_half、QK-Norm 顺序、CachedRoPE、position_ids gather）、分辨率泛化，配独立 mermaid 图 + 规格表 + 与 RoFormer/LLaMA 对比，并引用 tech report；若未专门提及，只在注意力图放 RoPE 旁路侧节点 + 规格表一行即可。参考文献部分要以官方 tech report 为一级来源（§0 能力/核心变化与 §5 架构细节引用 tech report）。",
+      "expected_output": "关键模块含 RoPE 分析且深度匹配：专门提及则独立小节（变体/频率/位置网格/应用/泛化 + 独立图 + 规格表 + 对比，引用 tech report），否则仅旁路侧节点 + 规格表；§0/§5 以官方 tech report 为一级来源并引用。",
+      "assertions": [
+        { "name": "rope-analysis-in-key-modules", "text": "关键模块含 RoPE 分析，深度与『是否专门提及』匹配（深挖含独立图+规格表+对比）", "passed": false, "evidence": "" },
+        { "name": "tech-report-as-source", "text": "§0 能力/核心变化与 §5 参考文献以官方 tech report 为一级来源并引用", "passed": false, "evidence": "" }
+      ],
+      "files": []
+    }
+  ]
+}
