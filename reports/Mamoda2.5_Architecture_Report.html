@@ -65,7 +65,7 @@
 </div>
 
 <h2 id="sec0">0. 模型介绍</h2>
-<p>Mamoda2.5 是字节跳动发布的统一多模态生成与编辑模型，隶属 Mamoda AR-Diffusion 系列（最新一代，承自 Mamoda2）<sup>[<a href="#ref1">[1]</a>][<a href="#ref2">[2]</a>]</sup>。它在单一模型中同时支持文生图、文生视频、图像编辑、视频编辑与多模态理解：以 Qwen3-VL-8B 作为自回归（AR）理解模块，配合“细粒度 MoE”的 Diffusion Transformer 生成骨干——128 个路由专家 + 1 个共享专家、Top-8 路由，总参 25B、每 token 仅激活约 3B（约 12%），并由 Wan2.2-5B 稠密权重上采样（upcycling）初始化<sup>[<a href="#ref1">[1]</a>]</sup>。相比前代 Mamoda2（Qwen3VL-8B + 3B 生成专家 + 2B 稠密 DiT，仅图像域）<sup>[<a href="#ref2">[2]</a>]</sup>，Mamoda2.5 把任务扩展到图像/视频生成与编辑：用 MetaQueries 取代 AR 视觉 token 预测、以 in-context 条件注入取代交叉注意力，引入 4×16×16 高压缩因果 VAE 与 ByT5 字符级文本渲染，大幅降低视频计算量；并联合 DMD 蒸馏 + DiffusionNFT 强化学习得到 4 步、无 CFG 的编辑模型。在 VBench 2.0 达 61.64、OpenVE-Bench 3.86 创视频编辑 SOTA，单卡推理较 Wan2.2-A14B 快约 12 倍<sup>[<a href="#ref1">[1]</a>]</sup>。</p>
+<p>Mamoda2.5 是字节跳动发布的统一多模态生成与编辑模型，隶属 Mamoda AR-Diffusion 系列<sup>[<a href="#ref1">[1]</a>][<a href="#ref2">[2]</a>]</sup>。单一模型同时支持文生图、文生视频、图像编辑、视频编辑与多模态理解：以 Qwen3-VL-8B 为自回归（AR）理解模块，配合“细粒度 MoE”的 Diffusion Transformer 骨干——128 路由专家 + 1 共享专家、Top-8 路由，总参 25B、每 token 仅激活约 3B（12%），并由 Wan2.2-5B 稠密权重上采样初始化<sup>[<a href="#ref1">[1]</a>]</sup>。相比前代 Mamoda2（Qwen3VL-8B + 3B 生成专家 + 2B 稠密 DiT，仅图像域）<sup>[<a href="#ref2">[2]</a>]</sup>，Mamoda2.5 扩展到图像/视频生成与编辑：以 MetaQueries 取代 AR 视觉 token 预测、以 in-context 条件注入取代交叉注意力，引入 4×16×16 高压缩 VAE 与 ByT5 字符级文本渲染，并联合 DMD+DiffusionNFT 蒸馏强化得到 4 步无 CFG 的编辑模型。VBench 2.0 达 61.64、OpenVE-Bench 3.86 创视频编辑 SOTA，单卡推理较 Wan2.2-A14B 快约 12 倍<sup>[<a href="#ref1">[1]</a>]</sup>。</p>
 
 <table>
   <tr><th colspan="3">输入规格与序列长度（以 480×832、81 帧 T2V 为例）</th></tr>
@@ -78,7 +78,7 @@
 </table>
 
 <h2 id="sec1">1. 整体架构</h2>
-<p>Mamoda2.5 是典型的“AR 理解 → DiT 生成 → VAE 编解码”三段式流水线（AR–Diffusion 框架）<sup>[<a href="#ref1">[1]</a>]</sup>。自回归模块负责对多模态输入做语义建模并产出条件表征；DiT-MoE 骨干对拼接后的统一条件序列做全局自注意力去噪；VAE 负责像素与潜空间互映射。编辑任务把参考视频/图像经 VAE 编码后，与噪声潜变量沿 batch 维拼接为双流（共享权重）再进入骨干（见 2.5 节）。</p>
+<p>Mamoda2.5 是典型的“AR 理解 → DiT 生成 → VAE 编解码”三段式流水线（AR–Diffusion 框架）<sup><a href="#ref1">[1]</a></sup>。自回归模块负责对多模态输入做语义建模并产出条件表征；DiT-MoE 骨干对拼接后的统一条件序列做全局自注意力去噪；VAE 负责像素与潜空间互映射。编辑任务把参考视频/图像经 VAE 编码后，与噪声潜变量沿 batch 维拼接为双流（共享权重）再进入骨干（见 2.5 节）。</p>
 
 <div class="mermaid">
 flowchart TD
@@ -140,7 +140,7 @@ flowchart TD
 
 <h3>1.2 全局规格表（系列各版本）</h3>
 <table>
-  <tr><th>维度</th><th>Mamoda2（前代）<sup>[<a href="#ref2">[2]</a>]</sup></th><th>Mamoda2.5（本报告）<sup>[<a href="#ref1">[1]</a>]</sup></th></tr>
+  <tr><th>维度</th><th>Mamoda2（前代）<sup><a href="#ref2">[2]</a></sup></th><th>Mamoda2.5（本报告）<sup><a href="#ref1">[1]</a></sup></th></tr>
   <tr><td>参数量</td><td>8B(VL) + 3B(AR gen) + 2B(DiT)，稠密</td><td>25B 总参 / ~3B 激活，MoE（约 12%）</td></tr>
   <tr><td>生成范式</td><td>AR 视觉 token 预测 + 稠密 DiT</td><td>AR MetaQueries 条件 + DiT-MoE 去噪（flow matching）</td></tr>
   <tr><td>条件编码器</td><td>Qwen3-VL-8B + gen experts</td><td>Qwen3-VL-8B + VLMTokenRefiner（+ ByT5 可选）</td></tr>
@@ -168,12 +168,12 @@ flowchart TD
   <tr><td>720p T2V（1280×720, 93帧）</td><td><code>z: [48,24,45,80]</code> → <code>x: [1,21120,3072]</code></td><td>L = 24×22×40 = 21120；S = 21632</td></tr>
   <tr><td>视频编辑（480×832, 81帧）</td><td>噪声+参考双流 <code>[2,48,21,30,52]</code></td><td>batch 维拼接，共享权重；S = 8702</td></tr>
 </table>
-<div class="note">注：权重尚未公开（“内部审核中”），上述形状以官方发布推理代码 <code>mamoda25/</code> 为准：编辑路径硬编码 48 通道潜变量（噪声与 VAE 参考特征沿 batch 拼接），故 z_dim / in_channels = 48；骨干维度（30 层 / 24 头 / 3072）与技术报告“由 Wan2.2-5B（dff=14336）上采样”一致<sup>[<a href="#ref1">[1]</a>]</sup>。混合精度策略：bf16 主计算、fp32 关键路径（时间嵌入/AdaLN 调制、FP32LayerNorm/RMSNorm 统计、VAE 编解码、噪声初始化、路由 gate）——详见 §3。</div>
+<div class="note">注：权重尚未公开（“内部审核中”），上述形状以官方发布推理代码 <code>mamoda25/</code> 为准：编辑路径硬编码 48 通道潜变量（噪声与 VAE 参考特征沿 batch 拼接），故 z_dim / in_channels = 48；骨干维度（30 层 / 24 头 / 3072）与技术报告“由 Wan2.2-5B（dff=14336）上采样”一致<sup><a href="#ref1">[1]</a></sup>。混合精度策略：bf16 主计算、fp32 关键路径（时间嵌入/AdaLN 调制、FP32LayerNorm/RMSNorm 统计、VAE 编解码、噪声初始化、路由 gate）——详见 §3。</div>
 
 <h2 id="sec2">2. 关键模块</h2>
 
 <h3>2.1 生成骨干：DiT-MoE（WanTransformer3DModel / WanTransformerBlock ×30）</h3>
-<p>骨干沿用 Wan2.2 的单流 DiT 块结构（FP32LayerNorm → 自注意力 → FFN），但把稠密 FFN 替换为细粒度 MoE 层；块内以 6 通道 AdaLN 调制注入时间条件<sup>[<a href="#ref1">[1]</a>][<a href="#ref5">[5]</a>]</sup>。整网由 <code>WanTransformer3DModel</code> 承载：patch_embedding（Conv3d 1,2,2）+ condition_embedder + 30×WanTransformerBlock + norm_out/proj_out + converter_mlp/in_context_proj/byt5_in。</p>
+<p>骨干沿用 Wan2.2 的单流 DiT 块结构（FP32LayerNorm → 自注意力 → FFN），但把稠密 FFN 替换为细粒度 MoE 层；块内以 6 通道 AdaLN 调制注入时间条件<sup><a href="#ref1">[1]</a><a href="#ref5">[5]</a></sup>。整网由 <code>WanTransformer3DModel</code> 承载：patch_embedding（Conv3d 1,2,2）+ condition_embedder + 30×WanTransformerBlock + norm_out/proj_out + converter_mlp/in_context_proj/byt5_in。</p>
 
 <div class="mermaid">
 flowchart TD
@@ -226,7 +226,7 @@ flowchart TD
 </table>
 
 <h3>2.2 注意力内部（WanAttention + 3D-RoPE + FlashAttention）</h3>
-<p>自注意力沿用 Wan 系列处理器：QKV 投影 → QK-Norm（跨头 RMSNorm，fp32）→ 拆头 → 3D-RoPE 仅作用于 q/k → FlashAttention（<code>dispatch_attention_fn</code>，flash_attn / NPU FA / SDPA）→ O 投影。位置编码为 Wan 3D-RoPE（轴频率切分 44/42/42，base θ=10000，real 旋转），属于标准实现；技术报告未描述定制 RoPE 设计，故按标准处理<sup>[<a href="#ref1">[1]</a>][<a href="#ref5">[5]</a>]</sup>。注意：in-context 的 VLM token 使用恒等 RoPE（cos=1, sin=0），不旋转。</p>
+<p>自注意力沿用 Wan 系列处理器：QKV 投影 → QK-Norm（跨头 RMSNorm，fp32）→ 拆头 → 3D-RoPE 仅作用于 q/k → FlashAttention（<code>dispatch_attention_fn</code>，flash_attn / NPU FA / SDPA）→ O 投影。位置编码为 Wan 3D-RoPE（轴频率切分 44/42/42，base θ=10000，real 旋转），属于标准实现；技术报告未描述定制 RoPE 设计，故按标准处理<sup><a href="#ref1">[1]</a><a href="#ref5">[5]</a></sup>。注意：in-context 的 VLM token 使用恒等 RoPE（cos=1, sin=0），不旋转。</p>
 
 <div class="mermaid">
 flowchart TD
@@ -268,7 +268,7 @@ flowchart TD
 </table>
 
 <h3>2.3 注意力掩码（in-context 全双向 + VLM padding 掩蔽）</h3>
-<p>掩码是 in-context 设计里差异最大的部分。Mamoda2.5 不用因果掩码：文本（VLM）token 与视频 token 在每一层、每一头双向全交互（技术报告强调此点）<sup>[<a href="#ref1">[1]</a>]</sup>。唯一的掩码是 <b>key-padding 掩码</b>——把 Qwen3-VL 512 长度中补零的位置从注意力中剔除（<code>prompt_mask</code> 源自 embedding 非零判定），视频 token 全部有效。</p>
+<p>掩码是 in-context 设计里差异最大的部分。Mamoda2.5 不用因果掩码：文本（VLM）token 与视频 token 在每一层、每一头双向全交互（技术报告强调此点）<sup><a href="#ref1">[1]</a></sup>。唯一的掩码是 <b>key-padding 掩码</b>——把 Qwen3-VL 512 长度中补零的位置从注意力中剔除（<code>prompt_mask</code> 源自 embedding 非零判定），视频 token 全部有效。</p>
 
 <div class="mermaid">
 flowchart TD
@@ -300,7 +300,7 @@ flowchart TD
 </table>
 
 <h3>2.4 MoE 层（MoELayer：TopKRouter + Expert + 共享专家）</h3>
-<p>MoE 层是 Mamoda2.5 的核心创新：把单流 DiT 的 FFN 替换为“128 个细粒度路由专家 + 1 个共享专家”，Top-8 路由。路由采用 sigmoid 打分 + 无辅助损失的 Expert Bias 负载均衡（同 DeepSeek-V3 思路）<sup>[<a href="#ref1">[1]</a>][<a href="#ref6">[6]</a>][<a href="#ref7">[7]</a>]</sup>：<code>s = σ(uᵀe_j)</code>，选择 <code>Top-8(s+b)</code>，但门控权重仍用原始亲和度归一化 <code>g = s/Σs</code>，b 只影响选择不扭曲输出。专家为 <code>Linear(3072→1024)→GELU(tanh)→Linear(1024→3072)</code>；共享专家恒激活，中间维 2048。推理代码按专家循环做掩码 matmul（<code>moe_grouped_gemm=False</code>），训练/部署可用 Grouped GEMM + token permute/unpermute 融合。</p>
+<p>MoE 层是 Mamoda2.5 的核心创新：把单流 DiT 的 FFN 替换为“128 个细粒度路由专家 + 1 个共享专家”，Top-8 路由。路由采用 sigmoid 打分 + 无辅助损失的 Expert Bias 负载均衡（同 DeepSeek-V3 思路）<sup><a href="#ref1">[1]</a><a href="#ref6">[6]</a><a href="#ref7">[7]</a></sup>：<code>s = σ(uᵀe_j)</code>，选择 <code>Top-8(s+b)</code>，但门控权重仍用原始亲和度归一化 <code>g = s/Σs</code>，b 只影响选择不扭曲输出。专家为 <code>Linear(3072→1024)→GELU(tanh)→Linear(1024→3072)</code>；共享专家恒激活，中间维 2048。推理代码按专家循环做掩码 matmul（<code>moe_grouped_gemm=False</code>），训练/部署可用 Grouped GEMM + token permute/unpermute 融合。</p>
 
 <div class="mermaid">
 flowchart TD
@@ -320,7 +320,7 @@ flowchart TD
     class EX core;
     class RT,SH,AD,U,Y aux;
 </div>
-<div class="diag-cap">图 5：MoE 层数据流。TopKRouter 为旁路 aux 节点（sigmoid + Top-8 + Expert Bias，仅选择逻辑），routed_experts 为计算核心（core 红）；共享专家恒激活并与之相加。输出 h<sub>t</sub> = u<sub>t</sub> + ΣFFN<sup>(s)</sup>(u<sub>t</sub>) + Σg<sub>j</sub>·FFN<sup>(r)</sup><sub>j</sub>(u<sub>t</sub>)<sup>[<a href="#ref1">[1]</a>]</sup>。</div>
+<div class="diag-cap">图 5：MoE 层数据流。TopKRouter 为旁路 aux 节点（sigmoid + Top-8 + Expert Bias，仅选择逻辑），routed_experts 为计算核心（core 红）；共享专家恒激活并与之相加。输出 h<sub>t</sub> = u<sub>t</sub> + ΣFFN<sup>(s)</sup>(u<sub>t</sub>) + Σg<sub>j</sub>·FFN<sup>(r)</sup><sub>j</sub>(u<sub>t</sub>)<sup><a href="#ref1">[1]</a></sup>。</div>
 
 <table>
   <tr><th colspan="3">图 5 规格</th></tr>
@@ -336,7 +336,7 @@ flowchart TD
 </table>
 
 <h3>2.5 条件编码与 in-context 注入（Qwen3-VL → VLMTokenRefiner → in-context；ByT5 文本渲染）</h3>
-<p>条件路径把多模态指令统一转为 token 序列：Qwen3-VL-8B 编码文本/指令 → VLMTokenRefiner（FFN + 2 层双向 Transformer）精炼 → 与可选的 ByT5 字符级嵌入（经 <code>byt5_in</code> 映射）在 512 长度窗内合并 → <code>in_context_proj</code> 投影到 DiT 隐维并加可学习位置嵌入 → 与视频 token 拼接，使整网做全局自注意力<sup>[<a href="#ref1">[1]</a>]</sup>。ByT5 面向字幕/招牌等字符级文本渲染（字节级，无需分词）。编辑时，参考视频/图像经 VAE 编码成潜变量，与噪声潜变量沿 batch 维拼接为双流共享权重（对应 Wan2.2 系列 I2V 的 batch-cond 手法）<sup>[<a href="#ref5">[5]</a>]</sup>。</p>
+<p>条件路径把多模态指令统一转为 token 序列：Qwen3-VL-8B 编码文本/指令 → VLMTokenRefiner（FFN + 2 层双向 Transformer）精炼 → 与可选的 ByT5 字符级嵌入（经 <code>byt5_in</code> 映射）在 512 长度窗内合并 → <code>in_context_proj</code> 投影到 DiT 隐维并加可学习位置嵌入 → 与视频 token 拼接，使整网做全局自注意力<sup><a href="#ref1">[1]</a></sup>。ByT5 面向字幕/招牌等字符级文本渲染（字节级，无需分词）。编辑时，参考视频/图像经 VAE 编码成潜变量，与噪声潜变量沿 batch 维拼接为双流共享权重（对应 Wan2.2 系列 I2V 的 batch-cond 手法）<sup><a href="#ref5">[5]</a></sup>。</p>
 
 <div class="mermaid">
 flowchart TD
@@ -379,7 +379,7 @@ flowchart TD
 </table>
 
 <h3>2.6 VAE（Wan2.2 3D 因果 VAE，4×16×16）</h3>
-<p>采用 Wan2.2 的 3D 因果 VAE，时空压缩比 4×16×16（总压缩 64），比常见的 4×8×8 少 4 倍空间 token，显著降低 DiT 计算/显存<sup>[<a href="#ref1">[1]</a>][<a href="#ref5">[5]</a>]</sup>。编码器逐级 2× 下采样（时间 4、空间 16），量化层 <code>quant_conv</code>；解码器对称上采样，推理时按 <code>feat_cache</code>（CACHE_T=2）流式分块（1+4+4+…帧）解码避免整段物化。</p>
+<p>采用 Wan2.2 的 3D 因果 VAE，时空压缩比 4×16×16（总压缩 64），比常见的 4×8×8 少 4 倍空间 token，显著降低 DiT 计算/显存<sup><a href="#ref1">[1]</a><a href="#ref5">[5]</a></sup>。编码器逐级 2× 下采样（时间 4、空间 16），量化层 <code>quant_conv</code>；解码器对称上采样，推理时按 <code>feat_cache</code>（CACHE_T=2）流式分块（1+4+4+…帧）解码避免整段物化。</p>
 
 <div class="mermaid">
 flowchart TD
@@ -417,9 +417,9 @@ flowchart TD
 
 <h3>2.7 系列差异（Mamoda2 ↔ Mamoda2.5；Wan2.2 关系）</h3>
 <ul>
-  <li><b>vs Mamoda2</b><sup>[<a href="#ref2">[2]</a>]</sup>：Mamoda2 用 AR 视觉 token 预测（MLLM 内嵌 3B 生成专家）+ 2B 稠密 DiT，条件经交叉注意力注入，仅图像域；Mamoda2.5 去掉 AR 视觉 token 预测，改为 MetaQueries 触发“生成专家”产出条件表征，任务扩展到视频，FFN 升级为 128 专家 MoE，条件改 in-context 注入，VAE 换 4×16×16 高压缩版。</li>
-  <li><b>vs Wan2.2</b><sup>[<a href="#ref5">[5]</a>]</sup>：Wan2.2-A14B 是“按噪声步切换”的两专家（高/低噪）MoE（27B/14B 激活），文本编码器 umT5 + 交叉注意力；Mamoda2.5 是 128 专家 token 级路由 + Qwen3-VL + in-context，骨干维度继承 Wan2.2-5B（3072/24 头/30 层，dff=14336），并经三步上采样初始化。</li>
-  <li><b>MoE 配置说明</b>：官方推理代码 <code>mamoda25/src</code> 内硬编码两个较小的 dev 配置（6B-A1B：32 专家 Top-4；20B-A3B：48 专家 Top-5+1 共享），按 num_heads 选择；最终发布版为技术报告所述 E128A8（128 专家 Top-8 + 1 共享，de=1024），其精确 config 随权重发布<sup>[<a href="#ref1">[1]</a>]</sup>。</li>
+  <li><b>vs Mamoda2</b><sup><a href="#ref2">[2]</a></sup>：Mamoda2 用 AR 视觉 token 预测（MLLM 内嵌 3B 生成专家）+ 2B 稠密 DiT，条件经交叉注意力注入，仅图像域；Mamoda2.5 去掉 AR 视觉 token 预测，改为 MetaQueries 触发“生成专家”产出条件表征，任务扩展到视频，FFN 升级为 128 专家 MoE，条件改 in-context 注入，VAE 换 4×16×16 高压缩版。</li>
+  <li><b>vs Wan2.2</b><sup><a href="#ref5">[5]</a></sup>：Wan2.2-A14B 是“按噪声步切换”的两专家（高/低噪）MoE（27B/14B 激活），文本编码器 umT5 + 交叉注意力；Mamoda2.5 是 128 专家 token 级路由 + Qwen3-VL + in-context，骨干维度继承 Wan2.2-5B（3072/24 头/30 层，dff=14336），并经三步上采样初始化。</li>
+  <li><b>MoE 配置说明</b>：官方推理代码 <code>mamoda25/src</code> 内硬编码两个较小的 dev 配置（6B-A1B：32 专家 Top-4；20B-A3B：48 专家 Top-5+1 共享），按 num_heads 选择；最终发布版为技术报告所述 E128A8（128 专家 Top-8 + 1 共享，de=1024），其精确 config 随权重发布<sup><a href="#ref1">[1]</a></sup>。</li>
 </ul>
 
 <h2 id="sec3">3. 推理优化</h2>
@@ -442,7 +442,7 @@ flowchart TD
 <p><b>计算强度</b>：GEMM 权重复用强度 ≈ 2S FLOPs/byte（bf16）。S=21632 → ≈4.3e4 FLOPs/byte；S=8702 → ≈1.7e4 FLOPs/byte，均远超机器平衡点（H100 ≈295、RTX 4090 ≈165）→ <b>compute-bound</b>。优化应聚焦降 FLOPs：MoE 稀疏激活（仅 12% 参数）、高压缩 VAE 减 token、步蒸馏、序列并行压每卡 S²。</p>
 
 <h3>3.2 多卡并行</h3>
-<p>官方训练/推理均面向 8 卡（xPU/Ascend）混合并行<sup>[<a href="#ref1">[1]</a>]</sup>。通信量估算（P=25B，bf16 c=2B，R=8 卡）：</p>
+<p>官方训练/推理均面向 8 卡（xPU/Ascend）混合并行<sup><a href="#ref1">[1]</a></sup>。通信量估算（P=25B，bf16 c=2B，R=8 卡）：</p>
 <table>
   <tr><th>策略</th><th>机制</th><th>通信量（每前向近似）</th><th>备注</th></tr>
   <tr><td>FSDP / FSDP2</td><td>权重分片，逐层 all-gather</td><td>≈ P·c = 50 GB（层间求和；8 卡分片 6.3 GB/卡）</td><td>官方训练用 FSDP2 + 多流预取重叠</td></tr>
@@ -477,10 +477,10 @@ flowchart TD
 <p>FlashAttention 是关键：无 FA 时 S=21632 需 24×21632²×2 ≈ 22.5 GB/层，不可行。官方额外用自适应缓存（Attention/FFN 分离缓存 + 滑窗块 offload）与滑动窗口块 offload 降内存。</p>
 
 <h3>3.5 FA / 稀疏注意力</h3>
-<p>注意力走 <code>dispatch_attention_fn</code>：flash_attn / NPU FA / SDPA 均可，is_causal=False（全双向）+ key-padding 掩码。官方部署级优化引入 <b>Selective and Sliding Tile Attention（SSTA）</b>（动态剪枝冗余时空 token + 滑窗 tile 计算，源自 HunyuanVideo 1.5）<sup>[<a href="#ref1">[1]</a>]</sup>，对长视频把注意力负担降到局部窗口 + 稀疏子集。仓库本身未内置稀疏 kernel，SSTA 属官方系统层能力。</p>
+<p>注意力走 <code>dispatch_attention_fn</code>：flash_attn / NPU FA / SDPA 均可，is_causal=False（全双向）+ key-padding 掩码。官方部署级优化引入 <b>Selective and Sliding Tile Attention（SSTA）</b>（动态剪枝冗余时空 token + 滑窗 tile 计算，源自 HunyuanVideo 1.5）<sup><a href="#ref1">[1]</a></sup>，对长视频把注意力负担降到局部窗口 + 稀疏子集。仓库本身未内置稀疏 kernel，SSTA 属官方系统层能力。</p>
 
 <h3>3.6 少步蒸馏</h3>
-<p>官方联合 DMD（分布匹配蒸馏）+ DiffusionNFT（在线前向强化）把 30 步、带 CFG 的编辑模型压缩为 <b>4 步、无 CFG</b> 的学生模型（Mamoda2.5-Edit-Distill），步数减 7.5×、去 CFG 再省约 2×<sup>[<a href="#ref1">[1]</a>]</sup>。冷启动先只训 DMD，再引入 NFT 对比损失；奖励系统融合编辑质量（VLM 评估）、视觉质量、背景一致性（SSIM）、文本渲染准确率（OCR/Levenshtein）四路信号。仓库内释放的推理脚本为 30–50 步（FlowMatchEuler）；4 步蒸馏权重随发布提供。</p>
+<p>官方联合 DMD（分布匹配蒸馏）+ DiffusionNFT（在线前向强化）把 30 步、带 CFG 的编辑模型压缩为 <b>4 步、无 CFG</b> 的学生模型（Mamoda2.5-Edit-Distill），步数减 7.5×、去 CFG 再省约 2×<sup><a href="#ref1">[1]</a></sup>。冷启动先只训 DMD，再引入 NFT 对比损失；奖励系统融合编辑质量（VLM 评估）、视觉质量、背景一致性（SSIM）、文本渲染准确率（OCR/Levenshtein）四路信号。仓库内释放的推理脚本为 30–50 步（FlowMatchEuler）；4 步蒸馏权重随发布提供。</p>
 
 <h3>3.7 融合算子（WanTransformerBlock 算子分析）</h3>
 <table>
@@ -506,11 +506,11 @@ flowchart TD
   <li><b>MetaQueries</b>：AR 侧可学习 query token 触发生成专家，避免 AR 视觉 token 预测的误差累积与延迟。</li>
   <li><b>在线编码流水线（训练）</b>：Encoder DP + Encoder Interleaved 双缓存，编码每 N×CP 步一次并缓存复用。</li>
   <li><b>自适应缓存 + 滑窗块 offload（推理）</b>：Attention/FFN 分离缓存、梯度校正漂移。</li>
-  <li><b>应用</b>：已用于内容审核与广告创意修复，内部广告视频编辑场景成功率 98%<sup>[<a href="#ref1">[1]</a>]</sup>。</li>
+  <li><b>应用</b>：已用于内容审核与广告创意修复，内部广告视频编辑场景成功率 98%<sup><a href="#ref1">[1]</a></sup>。</li>
 </ul>
 
 <h2 id="sec4">4. 性能与加速数据</h2>
-<p>以下为官方技术报告 Table 2 数据，时间仅计 DiT 去噪阶段（不含 VAE / 文本编码）<sup>[<a href="#ref1">[1]</a>]</sup>。</p>
+<p>以下为官方技术报告 Table 2 数据，时间仅计 DiT 去噪阶段（不含 VAE / 文本编码）<sup><a href="#ref1">[1]</a></sup>。</p>
 <table>
   <tr><th>模型</th><th>任务</th><th>分辨率</th><th>帧数</th><th>步数</th><th>时间（s）</th><th>来源</th></tr>
   <tr><td>Mamoda2.5</td><td>文生视频</td><td>720px</td><td>93</td><td>50</td><td>110</td><td>[1]</td></tr>
