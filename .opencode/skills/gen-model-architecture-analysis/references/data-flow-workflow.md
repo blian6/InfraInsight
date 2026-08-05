@@ -42,6 +42,15 @@ Usually `L = (H'/h_patch) * (W'/w_patch) * F'` for the video example above
 (`45*80*21 = 75600`). Verify against the pipeline's `seq_len` computation, which may
 also align to a sequence-parallel size: `ceil(L / sp_size) * sp_size`.
 
+## 4.1 Single-stream unified backbone: batch folded into the sequence
+
+Unified audio-video / multi-modality backbones (e.g. MAGI-2) often fold the
+batch into the sequence: CFG cond/uncond samples are packed into ONE long
+sequence split by `cu_seqlens` (varlen), so the model input is a **2D
+`[S, C]`** (not `[B, S, C]`) and `S = 2 × single-sample-tokens` when CFG=2.
+Apply the `×CFG` factor consistently in the §0 input-spec table, the overall
+diagram, and every FLOPs / memory estimate.
+
 ## 5. Channel concatenation (conditional variants)
 
 Image-to-video variants often concatenate extra channels before patchify:
@@ -63,6 +72,12 @@ Image-to-video variants often concatenate extra channels before patchify:
   `image_rope2d_emb`, `rope3d`) or `rope_type`/`base_rescale_factor` config mean
   the model **specifically mentions** RoPE → do a deep-dive; otherwise standard
   side-node + spec-table treatment.
+- **Coordinate / element-wise Fourier RoPE** (`ElementWiseFourierEmbed`,
+  MAGI-2): `cos/sin` are derived per token from an `[L,9]` coordinate tensor
+  (t,h,w + sizes + ref sizes, scale `(ref−1)/(size−1)`), not a cached table.
+  The rotary dim is `axes × 2 × num_bands` (MAGI-2: 3×2×16 = 96) and may be
+  **less than** `head_dim` (128) — only the first 96/128 dims rotate. Verify
+  per-axis from the code, never assume the whole head_dim rotates.
 - **Image-aware positions**: for 2D RoPE the image tokens use a meshgrid offset
   `beta_y = L + (w*h − h)/2`, `beta_x = L + (w*h − w)/2` (text seq at position `L`,
   image slice `(h, w)`), concatenated into `all_pos [seq_len, 1, 2]`; text tokens

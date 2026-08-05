@@ -12,6 +12,25 @@ Do not change the section order or merge sections.
 5. 参考文献        — 分类列出 + 正文角标引用
 ```
 
+### 可选变体：技术亮点置顶（仅当用户明确要求）
+
+用户可要求把「技术亮点」（综合官方技术报告/论文与代码核实提炼的能力点，每条 ≤200 字、
+带引用角标）作为 §1，其余内容顺延为 0–6 结构：
+
+```
+0. 模型介绍       — ≤500 字，能力 + 关键变化
+1. 技术亮点       — 新增；每条 ≤200 字，来源标注（tech report 为一级来源）
+2. 整体架构       — 原 §1
+3. 关键模块       — 原 §2（每图后附代码路径行）
+4. 推理优化       — 原 §3
+5. 性能与加速数据 — 原 §4
+6. 参考文献       — 原 §5
+```
+
+- `check_diagrams.mjs` 不硬编码章节数；ToC 锚点与编号保持连续（`#sec0…#sec6`）即可通过。
+- 默认仍用固定 0–5 结构；仅当用户明确提出「技术亮点置顶/作为第 1 章节」等要求时才切换，
+  且不合并、不互换其他章节。
+
 ## 输出文件与标题/目录
 
 - **输出文件**：必须命名为 `{模型名}_Architecture_Report.html`（如 `Wan2.2_Architecture_Report.html`）。
@@ -28,7 +47,7 @@ Do not change the section order or merge sections.
 ## 规格要求一览（Spec Summary）
 
 - **报告结构**：0–5 固定（见上）；顶部 ToC；标题含规格+核心变化点；文件 `{模型名}_Architecture_Report.html`。
-- **架构图**：节点首行=英文算子/模块名（×N）；边=`name: [dims] (values)`（无 dtype）；三色 core/key/aux（图1 仅展开模块上色）；中轴+侧连；AdaLN 单节点；全英文；`<br/>`（禁 `\n`）；每图后规格表（算子变量+张量 dtype）；输入一致性（§0/§1/§2）。
+- **架构图**：节点首行=英文算子/模块名（×N）；边=`name: [dims] (values)`（无 dtype）；三色 core/key/aux（图1 仅展开模块上色）；中轴+侧连；AdaLN 单节点；全英文；`<br/>`（禁 `\n`）；每图后规格表（算子变量+张量 dtype）；输入一致性（§0/§1/§2）；§3 每图后附代码路径行（相对仓根、含仓根目录名）。
 - **理论分析**：§3.1 FLOPs+计算强度、§3.2 并行通信量、§3.4 显存估算、§3.7 算子融合。
 - **§4**：性能数据 + 加速效果，不含 GPU 算力/相对算力比表（除非用户要求）。
 - **验证**：`scripts/validate_mermaid.mjs`（语法/渲染）+ `scripts/check_diagrams.mjs`（规范断言）+ 引用锚点 + HTML 结构 + 编号连续性。
@@ -41,6 +60,7 @@ Do not change the section order or merge sections.
 - [ ] §0 正文 ≤500 字，含输入规格与序列长度表（不计入）
 - [ ] §1 含图1 + 1.1 统一命名规格 + 全局规格表 + shape 核算表
 - [ ] §2 各模块图 + 每图后规格表；系列差异就地阐述
+- [ ] §3 每张架构图后附代码路径行（相对仓根、含仓根目录名、无本地绝对路径、行号与仓库符号对齐）
 - [ ] §3 编号 3.1–3.8（含理论分析）
 - [ ] §4 性能数据 + 加速效果（无 GPU 算力比表）
 - [ ] §5 参考文献分类 + 锚点
@@ -127,6 +147,15 @@ Present in this priority order:
 2. **Text / condition encoder** (e.g. T5/umt5): config table + diagram.
 3. **VAE encoder** (and any input-image encoding paths, masking).
 4. **VAE decoder** + streaming / chunked decode (feat_cache) details.
+- **代码路径（§3 每个模块图必附）**：§3 关键模块的每一张架构图之后（diag-cap 之后、规格表之前）必须附一行代码路径，
+  `<p class="code-path">代码路径：<code>&lt;仓根目录名&gt;/仓库内相对路径:行号</code>（模块名）· …</p>`。
+  路径**相对代码仓根、并带上仓根目录名**（如 `MAGI-2-preview/inference/model/magi2_preview.py:1942`（MHCHandler）），
+  **绝不使用本地绝对路径**（`D:\…`、`/home/…`）；行号须与仓库实际符号（class/def）逐一核对。
+
+- **稀疏注意力须重点分析**：当模型存在窗口/块/range 稀疏注意力（如 refiner 的
+  flex/window attention）时，在关键模块中给独立小节：①掩码/范围计算方式（4D bool
+  掩码或 `q_ranges/k_ranges` 区间掩码的构造步骤 + 掩码变体表）；②**稀疏度量化**——
+  QK 覆盖比、相对稠密的注意力 FLOPs 削减倍数、边界/负载非均匀性；③代码路径行。
 
 Rules: the main structural spine of each diagram must stay visually dominant;
 condition/modulation/embedding detail goes to side subgraphs or tables.

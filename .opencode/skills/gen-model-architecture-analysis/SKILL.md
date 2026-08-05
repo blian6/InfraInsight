@@ -280,6 +280,27 @@ limit, and the file is named `{模型名}_Architecture_Report.html`.
   → 博客；§0 模型介绍的能力/核心变化与 §5 参考文献都以 tech report 为第一来源，
   架构细节（尤其定制 RoPE、频率切分）通常只在 tech report 里。抓取失败立即换源
   （arXiv HTML / 仓库内 PDF / 镜像），引用 ID 交付前核实，不预填未验证的 URL。
+- **图内节点名只用 `[A-Za-z0-9_.']`，禁连字符/逗号**：`check_diagrams.mjs` 的 node-first-line
+  断言只放行该字符集（×N 可选）。`Qwen35-27B`（连字符）会 FAIL，写成 `Qwen35_27B`
+  （MAGI-2 图 1 实证）。
+- **边标签带冒号就必须带 `[dims]`**：`check_diagrams.mjs` 对含 `:` 的边标签要求同时含 `[`；
+  `"chunks: first3 step5"` 会 FAIL，去掉冒号改成 `"chunks first3 step5"`（MAGI-2 图 10 实证）。
+- **图后规格表必须出现字面 `<table>`**：checker 用 `/<table>/` 在「图+caption+5000 字符」窗口内
+  匹配，`<table class="spec-table">` 不被命中（有空格/属性）→ 图后表格直接用 `<table>`，
+  样式 class 放在 `<tr>`/行内（MAGI-2 全部 11 图实证）。
+- **坐标式 Fourier RoPE 的旋转维 ≠ head_dim**：`ElementWiseFourierEmbed` 输出
+  `轴数×2×频带数`（MAGI-2 = 3×2×16 = 96 < head_dim 128），只旋转前 96/128 维；按代码逐项算，
+  勿假设整 head_dim 都被旋转。
+- **单流统一主干把 batch 折叠进序列维**：CFG 的 cond/uncond 样本 varlen 打包成一条 2D `[S,C]`
+  序列（`cu_seqlens` 切分），shape/FLOPs 核算要 ×CFG 倍数（MAGI-2：S = 2×(57344+250+500) = 116188）。
+- **罕见/自研机制（如 mHC）找不到外部出处时如实标注**：mHC 无 arXiv 论文、grep.app 与
+  DuckDuckGo 搜 `MHCHandler`/`MultiHeadConsensus` 均 0 命中、GitHub API 常被限流；从代码推导
+  机制并在报告标注「代码来源/技术博客仅提及」，不臆断归属某论文。
+- **§0 ≤500 字按去掉 `<sup>` 引用后的正文计，仍可能超限**：MAGI-2 初稿 584 字 → 裁到 497；
+  交付前用脚本数（剥离 `<sup>…</sup>` 与标签后的 length）。
+- **章节结构可用户定制（如技术亮点置顶 → 0–6）**：`check_diagrams.mjs` 不硬编码章节数，
+  ToC 锚点/编号连续即可通过；默认仍用固定 0–5，用户明确要求时才改（见
+  `report-structure.md`「可选变体」）。
 
 ## Report structure (fixed)
 

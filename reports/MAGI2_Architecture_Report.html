@@ -28,6 +28,8 @@
   .toc a { color: #1668dc; text-decoration: none; }
   .spec-table { margin-bottom: 24px; }
   .offline-hint { font-size: 0.85em; color: #9aa0a6; }
+  .code-path { font-size: 0.85em; color: #4b5563; background: #f9fafb; border-left: 3px solid #9aa0a6; padding: 6px 12px; margin: 6px 0 4px; }
+  .code-path code { background: #e8eefc; padding: 1px 4px; border-radius: 3px; }
   .hl-item { margin-bottom: 18px; }
   .hl-item b { color: #0b2b52; }
 </style>
@@ -141,14 +143,15 @@ flowchart TD
     class ZP,ZPV,AL,INT,ZRD,TXT,VID,AUD aux;
 </div>
 <div class="diag-cap">图 1：MAGI-2 Preview 两阶段生成数据流（shape 标注；dtype 见规格表）。preview 512×896（潜变量 32×32×56）→ refiner 1088×1920（潜变量 63×68×120）；音频仅由 preview 去噪，refiner 音频置空<sup><a href="#ref3">[3]</a></sup>。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/pipeline/entry.py:140</code>（入口）· <code>MAGI-2-preview/inference/pipeline/inference_engine.py:105</code>（Magi2InferenceEngine）· <code>MAGI-2-preview/inference/pipeline/pipeline.py:106</code>（Magi2Evaluator）· <code>MAGI-2-preview/configs/magi2_preview.json</code> · <code>MAGI-2-preview/configs/magi2_refiner.json</code></p>
 <table>
 <tr><th colspan="3">算子变量</th></tr>
 <tr><td>TransformerBlock ×40（preview）</td><td>(layers) 40, (mm_layers) [0,1,38,39], (moe_layers) 2–37（36 层稀疏）</td><td>单流主干，mHC 内嵌，图 2 展开</td></tr>
 <tr><td>TransformerBlock ×30（refiner）</td><td>(layers) 30, (local_attn) 全部 30 层窗口注意力, (mm_layers) [0,1,28,29]</td><td>dense MLP，无 MoE/mHC，图 7 展开</td></tr>
 <tr><td>PreAdapter / PostAdapter</td><td>(in) 视频 48 / 音频 64 / 文本 5120 → (adapter_dim) 12288; 输出视频 48 / 音频 64</td><td>fp32 Linear；virtual_width_factor = mHC num_stream = 4</td></tr>
 <tr><td>Qwen35-27B</td><td>(dim) 5120, (skip_layer) 2, (max_len) 7000, (only rank0)</td><td>取倒数第 3 层 hidden state，CP 组内广播</td></tr>
-<tr><td>TurboVAED</td><td>(window) first 3 + step 5, (temporal_upsample) 8×, (one rank)</td><td>蒸馏解码器，滑窗解码，图 8</td></tr>
-<tr><td>SAAudioVAE</td><td>(sr) 44100, (downsample) 1024, (latent) 64</td><td>仅解码；模型无音频编码器</td></tr>
+<tr><td>TurboVAED</td><td>(window) first 3 + step 5, (temporal_upsample) 8×, (one rank)</td><td>蒸馏解码器，滑窗解码，图 11</td></tr>
+<tr><td>SAAudioVAE</td><td>(sr) 44100, (downsample) 1024, (latent) 64</td><td>仅解码；模型无音频编码器，图 12</td></tr>
 <tr><th colspan="3">张量 dtype</th></tr>
 <tr><td>x / z / audio_latent</td><td>[116188,12288] / [48,32,32,56] / [250,64]</td><td>bf16 主计算；噪声与 VAE I/O fp32</td></tr>
 <tr><td>txt_feat</td><td>[1,500,5120]</td><td>bf16（文本编码器输入/输出）</td></tr>
@@ -226,6 +229,7 @@ flowchart TD
     class X,XO,RS,RSH,ROPE,TIME aux;
 </div>
 <div class="diag-cap">图 2：preview 主干单层分解（TransformerLayer ×40）。mHC 为共识模块（图 6 展开），Attention 见图 3，MultiHeadMoE 见图 5；mm_layers 为 [0,1,38,39]。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/model/magi2_preview.py:2915</code>（TransformerLayer）· <code>MAGI-2-preview/inference/model/magi2_preview.py:3123</code>（TransformerBlock）· <code>MAGI-2-preview/inference/model/magi2_preview.py:3184</code>（Transformer）· <code>MAGI-2-preview/inference/pipeline/preview_data_proxy.py:461</code>（Magi2DataProxy）· <code>MAGI-2-preview/configs/magi2_preview.json</code></p>
 <table>
 <tr><th colspan="3">算子变量</th></tr>
 <tr><td>TransformerLayer ×40</td><td>(hidden) 3072, (num_stream) 4, (mhc) 开, (attn_gating) 开, (sinks) 1</td><td>mm_layers 用模态专家线性层</td></tr>
@@ -271,6 +275,7 @@ flowchart TD
     class A,OUT,IP,PM,SINK,CP,CO aux;
 </div>
 <div class="diag-cap">图 3：注意力内部（Attention，preview）。q_norm/k_norm 输出 fp32；FA3 在 Ulysses all-to-all 之后按 (S/8, 24, 128) 运行。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/model/magi2_preview.py:2326</code>（Attention）· <code>MAGI-2-preview/inference/model/magi2_preview.py:2250</code>（magi2_fa3_with_sink_cp）· <code>MAGI-2-preview/inference/model/magi2_preview.py:1448</code>（ModalityDispatcher）· <code>MAGI-2-preview/inference/infra/parallelism/all_to_all_primitive.py</code>（Ulysses all-to-all）</p>
 <table>
 <tr><th colspan="3">算子变量</th></tr>
 <tr><td>pre_norm</td><td>MultiModalityRMSNorm, (eps) 1e-6</td><td>num_modality=3（mm_layers）或 1</td></tr>
@@ -287,7 +292,7 @@ flowchart TD
 </table>
 
 <h4>3.2.1 注意力掩码与 varlen</h4>
-<p>MAGI-2 不使用显式 4D 掩码，而是以 <b>varlen（cu_seqlens）+ 全双向注意力</b> 处理序列：CFG 的 cond/uncond 两个样本被打包成一条长序列（cu_seqlens=[0, S₁, S₁+S₂]），每个样本内部视频/音频/文本 token 之间全可互相 attend<sup><a href="#ref1">[1]</a></sup>。掩码变体事实上仅两类：①preview 全双向（无条件掩码，依赖 varlen 切分，sink token 加入每个样本头部提供全局锚点）；②refiner 窗口注意力（q_ranges/k_ranges 限定每块可见 K 范围，见 3.6）。与 AR 模型不同，这里没有 KV 缓存/截断——每次去噪步都是全新前向。</p>
+<p>MAGI-2 不使用显式 4D 掩码，而是以 <b>varlen（cu_seqlens）+ 全双向注意力</b> 处理序列：CFG 的 cond/uncond 两个样本被打包成一条长序列（cu_seqlens=[0, S₁, S₁+S₂]），每个样本内部视频/音频/文本 token 之间全可互相 attend<sup><a href="#ref1">[1]</a></sup>。掩码变体事实上仅两类：①preview 全双向（无条件掩码，依赖 varlen 切分，sink token 加入每个样本头部提供全局锚点）；②refiner 窗口注意力（range 掩码 q_ranges/k_ranges 限定每块可见 K 范围，构造与稀疏度见 3.6.1）。与 AR 模型不同，这里没有 KV 缓存/截断——每次去噪步都是全新前向。</p>
 
 <h3 id="sec3-3">3.3 位置编码（Element-Wise Fourier 3D RoPE，深挖）</h3>
 <p>MAGI-2 采用非标准坐标式 RoPE：<code>ElementWiseFourierEmbed</code> 直接消费每 token 的 9 维坐标 <code>[t, h, w, T, H, W, ref_T, ref_H, ref_W]</code>，先算缩放 <code>scale=(ref−1)/(size−1)</code>（对视频 "extra" 模式 scale=1，"inter" 模式把空间坐标缩到 32×32 参考），对 h/w 做中心对齐（时间轴不居中），再投影到倒频带宽 <code>bands=1/10000^(i/16)</code>（16 个频带），输出 <code>[S, 3·2·16=96]</code>，在注意力中 <code>tensor_split</code> 出 cos/sin 各 <code>[S,48]</code>，以 half-split 旋转 q/k 头维前 96 维（后 32 维不旋转）。音频坐标按 <code>magic_audio_ref_t=(L_a−1)//8+1</code> 压缩到视频时间轴上，文本坐标加负偏移对齐在视频之后，参考图像坐标放在 t_off=T'+2+k 处。</p>
@@ -317,6 +322,7 @@ flowchart TD
     class C,SPL,CENT,SC,FB,CAT,TS,APP,QK aux;
 </div>
 <div class="diag-cap">图 4：Element-Wise Fourier 3D RoPE（坐标 → 频带投影 → cos/sin → 旋转 q/k 前 96/128 维）。位置网格与插值模式见规格表。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/model/magi2_preview.py:701</code>（ElementWiseFourierEmbed）· <code>MAGI-2-preview/inference/model/magi2_preview.py:786</code>（get_coords）· <code>MAGI-2-preview/inference/model/magi2_preview.py:1138</code>（apply_rotary_emb_torch）· <code>MAGI-2-preview/inference/pipeline/preview_data_proxy.py:259</code>（coords_to_cat/_default_coords）</p>
 <table>
 <tr><th colspan="3">算子变量</th></tr>
 <tr><td>coords_mapping</td><td>(dim) 9 = (t,h,w,T,H,W,ref_T,ref_H,ref_W)</td><td>视频/音频/文本/参考图各按坐标布局生成</td></tr>
@@ -360,6 +366,7 @@ flowchart TD
     class N,RS,EPD,SORT,EPU,ADD,OUT,BIAS aux;
 </div>
 <div class="diag-cap">图 5：Multi-Head MoE（MultiHeadMoELayer，preview 36 层）。ep_dispatch/ep_undispatch 为固定形状 head-parallel all-to-all；路由（灰）非计算核心，专家 GEMM（红）为核心。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/model/magi2_preview.py:2699</code>（MultiHeadMoELayer）· <code>MAGI-2-preview/inference/model/magi2_preview.py:2495</code>（CoreMultiHeadMoE）· <code>MAGI-2-preview/inference/model/magi2_preview.py:3277</code>（ep_dispatch/ep_undispatch）· <code>MAGI-2-preview/inference/flash_mh_moe/route.py:157,209</code>（路由/全局排序）· <code>MAGI-2-preview/inference/flash_mh_moe/triton/mh_moe_fwd.py:231</code>（mh_moe_fwd_func）</p>
 <table>
 <tr><th colspan="3">算子变量</th></tr>
 <tr><td>split_linear / merge_linear</td><td>(in) 3072 → 3072</td><td>投影路由表示（fp32 权重）</td></tr>
@@ -403,6 +410,7 @@ flowchart TD
     class S,FL,NORM,SPL,SA,SK1,SK2,APPLY,IN,HC,S2 aux;
 </div>
 <div class="diag-cap">图 6：mHC 多流共识（MHCHandler）。每层在注意力前（pre_attn）与 MLP 前（pre_mlp）各做一次「收缩」，注意力/MLP 后（post_attn/post_mlp）各做一次「展开混合」。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/model/magi2_preview.py:1942</code>（MHCHandler）· <code>MAGI-2-preview/inference/model/magi2_preview.py:2976</code>（_init_mhc）· <code>MAGI-2-preview/inference/common/magi2_config.py:101</code>（MHCConfig）</p>
 <table>
 <tr><th colspan="3">算子变量</th></tr>
 <tr><td>mhc_norm</td><td>(dim) 12288, (num_modality) 3/1, (out_dtype) fp32</td><td>拼接流归一，weight 偏置 +1</td></tr>
@@ -446,6 +454,7 @@ flowchart TD
     class X,ADD1,ADD2,OUT,FFA aux;
 </div>
 <div class="diag-cap">图 7：refiner 主干单层（TransformerLayer ×30）。窗口注意力基于 8×4×4 块的 3D grid（半径 2），尾部 dense 上下文块与视频互见。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/model/magi2_refiner.py:1955</code>（TransformerLayer）· <code>MAGI-2-preview/inference/model/magi2_refiner.py:1606</code>（Attention）· <code>MAGI-2-preview/inference/model/magi2_refiner.py:102</code>（FFAHandler）· <code>MAGI-2-preview/inference/model/magi2_refiner.py:1521</code>（flex_flash_attn_with_cp）· <code>MAGI-2-preview/inference/pipeline/refiner_data_proxy.py:84,139,506</code>（窗口注意力/代理）· <code>MAGI-2-preview/configs/magi2_refiner.json</code></p>
 <table>
 <tr><th colspan="3">算子变量</th></tr>
 <tr><td>TransformerLayer ×30</td><td>(hidden) 4096, (q/kv) 32/8, (mm_layers) [0,1,28,29]</td><td>dense MLP；残差 + pre_norm，无 mHC</td></tr>
@@ -457,6 +466,64 @@ flowchart TD
 <tr><td>x / qkv / out</td><td>[1029160,4096] / [1029160,16896] / [1029160,4096]</td><td>bf16</td></tr>
 <tr><td>q/k</td><td>[1029160,32,128]</td><td>bf16，RoPE fp32</td></tr>
 <tr><td>q_ranges / k_ranges</td><td>[~num_blocks,2]</td><td>int32</td></tr>
+</table>
+
+<h3 id="sec3-6-1">3.6.1 窗口注意力的范围掩码计算（refiner 稀疏 FA）</h3>
+<p>refiner 的稀疏注意力不使用 4D bool 掩码，而是 <b>range（区间）掩码</b>：视频 token 按 8×4×4 块划分并做块重排（使窗口落在连续区间），每个查询块只对 3D grid 半径 2 内的 K 块（对称邻域、非因果）做注意力；视频块对文本/音频尾部稠密全可见、尾部对视频与自身全可见。最终以 <code>q_ranges/k_ranges</code>（int32 [N,2]）交给 <code>flex_flash_attn_with_cp</code> 按 range 分块执行（代码核实）。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    V["video_tokens"] -->|"grid (63,68,120)"| BP["block_partition"]
+    BP -->|"blocks (8,4,4)"| BR["block_ranges"]
+    BR -->|"[B,2] start,end"| BO["block_reorder"]
+    BR -->|"block_ranges"| WG["grid_window"]
+    BO -->|"token_order"| WG
+    WG -->|"q own block range"| QT["q_ranges"]
+    WG -->|"k union radius 2"| KT["k_ranges"]
+    TAIL["text_audio_tail"] -->|"dense tail"| DT["dense_tail"]
+    DT -->|"tail to all, video to tail"| QT
+    DT -->|"tail_range"| KT
+    QT -->|"q_ranges: [N,2]"| FFA["FFAHandler"]
+    KT -->|"k_ranges: [N,2]"| FFA
+    FFA -->|"ranges"| FA["flex_flash_attn_with_cp"]
+    FA -->|"out"| O["attn_out"]
+
+    class FA core;
+    class BP,BR,BO,WG,DT,FFA key;
+    class V,TAIL,QT,KT,O aux;
+</div>
+<div class="diag-cap">图 8：refiner 窗口注意力的范围掩码构造（块划分 → 块区间 → 块重排 → grid 窗口 ∪ 稠密尾部 → q_ranges/k_ranges → flex_flash_attn_with_cp）。range 掩码而非 4D bool；稀疏度量化见规格表。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/pipeline/refiner_data_proxy.py:568</code>（_build_video_block_ranges）· <code>MAGI-2-preview/inference/pipeline/refiner_data_proxy.py:587</code>（_build_block_order）· <code>MAGI-2-preview/inference/pipeline/refiner_data_proxy.py:139</code>（BlockGridLocalAttn）· <code>MAGI-2-preview/inference/pipeline/refiner_data_proxy.py:644,656</code>（_dense_context_q_ranges/_build_window_local_attn_handler）· <code>MAGI-2-preview/inference/model/magi2_refiner.py:1521</code>（flex_flash_attn_with_cp）· <code>MAGI-2-preview/configs/magi2_refiner.json</code></p>
+<table>
+<tr><th colspan="3">算子变量（范围掩码构造）</th></tr>
+<tr><td>block_partition</td><td>(bs_t,bs_h,bs_w) (8,4,4)，块网格 (8,17,30)=4080 块，每块 8×4×4=128 token（t 边界块 112）</td><td>patch_nums=(63,68,120)</td></tr>
+<tr><td>block_ranges</td><td>cumsum → 每块 [start,end)</td><td>int32 [4080,2]</td></tr>
+<tr><td>block_reorder</td><td>token_order 块连续 + 尾部追加；token_restore_order 还原</td><td>窗口落在连续区间</td></tr>
+<tr><td>grid_window</td><td>(radius) (2,2,2) 对称 3D 邻域，最多 5³=125 块；平均可见块 4.25×4.647×4.8 ≈ 94.8</td><td>BlockGridLocalAttn</td></tr>
+<tr><td>dense_tail</td><td>视频块→tail_range；尾部块→video_range ∪ tail_range</td><td>文本/音频与视频稠密互见</td></tr>
+<tr><td>FFAHandler</td><td>(attn_type_map) 全 0, (auto_range_merge) 开, (sparse_load/block_sparse) 关, (max_seqlen_k) total</td><td>flex_flash_attn_with_cp 消费</td></tr>
+<tr><th colspan="3">稀疏度（对照稠密）</th></tr>
+<tr><td>平均 K / 查询块</td><td>≈94.8 块 × 128 ≈ 1.2 万（内部块 125×128=1.6 万）</td><td>QK 覆盖比 ≈ 6.75e9 / 2.648e11 ≈ 2.6%</td></tr>
+<tr><td>注意力 FLOPs</td><td>稠密 ~4.3e15/层 → 窗口 ~1.1e14/层</td><td>削减 ≈ 39×</td></tr>
+<tr><td>非均匀性</td><td>可见块数 27–125（三轴边界裁剪）；t 边界块 112&lt;128</td><td>range_merge 合并相同 K 模式缓解</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>q_ranges / k_ranges</td><td>[N,2]</td><td>int32</td></tr>
+<tr><td>token_order / block_ranges</td><td>[total] / [4080,2]</td><td>int32</td></tr>
+</table>
+
+<h4>掩码变体（preview / refiner）</h4>
+<table>
+<thead><tr><th>场景</th><th>掩码类型</th><th>可见范围</th><th>稀疏度</th></tr></thead>
+<tbody>
+<tr><td>preview 全部层</td><td>varlen cu_seqlens + sink（无窗口）</td><td>全序列双向</td><td>0%（稠密，window=-1）</td></tr>
+<tr><td>refiner block-grid（发货配置）</td><td>range 掩码（q_ranges/k_ranges）</td><td>视频块 3D 半径 2 邻域 + 文本/音频稠密</td><td>≈2.6% 覆盖（跳过 ≈97.4% QK 对）</td></tr>
+<tr><td>refiner 帧级（frame_receptive_field=11）</td><td>帧范围掩码（calc_local_attn_ffa_handler）</td><td>每帧 ±11 帧 ≈ 23/63 帧</td><td>≈36% 覆盖（更密，未发货）</td></tr>
+<tr><td>full_attn_layers 回退</td><td>—（flex 全范围）</td><td>全序列</td><td>0%（当前为空）</td></tr>
+</tbody>
 </table>
 
 <h3 id="sec3-7">3.7 文本编码器（Qwen3.5-27B）</h3>
@@ -476,7 +543,8 @@ flowchart TD
     class T key;
     class P,OUT,SP,S2 aux;
 </div>
-<div class="diag-cap">图 8：文本编码路径（Qwen35TextEncoder）。仅 cp rank0 运行，DistBroadcaster 广播到 cp 组。</div>
+<div class="diag-cap">图 9：文本编码路径（Qwen35TextEncoder）。仅 cp rank0 运行，DistBroadcaster 广播到 cp 组。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/model/qwen35.py:223</code>（Qwen35TextEncoder）· <code>MAGI-2-preview/inference/pipeline/inference_engine.py:772</code>（get_text_encoder_embedding）· <code>MAGI-2-preview/inference/pipeline/inference_engine.py:192</code>（DistBroadcaster）</p>
 <table>
 <tr><th colspan="3">算子变量</th></tr>
 <tr><td>Qwen3.5-27B</td><td>(params) ~27B, (hidden) 5120, (max_len) 7000</td><td>skip_layer=2 → hidden_states[-(3)]</td></tr>
@@ -501,7 +569,8 @@ flowchart TD
     class ENC key;
     class IMG,OUT aux;
 </div>
-<div class="diag-cap">图 9：视频 VAE 编码路径（Wan2_2_VAE.encode）。参考图 letterbox 到生成分辨率后编码，与 special token 一起注入主干。</div>
+<div class="diag-cap">图 10：视频 VAE 编码路径（Wan2_2_VAE.encode）。参考图 letterbox 到生成分辨率后编码，与 special token 一起注入主干。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/model/vae2_2.py:875</code>（Wan2_2_VAE）· <code>MAGI-2-preview/inference/model/vae2_2.py:512</code>（Encoder3d）· <code>MAGI-2-preview/inference/pipeline/inference_engine.py:344</code>（_encode_images）</p>
 <table>
 <tr><th colspan="3">算子变量</th></tr>
 <tr><td>Encoder3d</td><td>(dim) 160, (z_dim) 48, (spatial) 16×, (temporal) 4×</td><td>causal chunked 编码（CACHE_T=2）</td></tr>
@@ -527,7 +596,8 @@ flowchart TD
     class SL key;
     class Z,OUT aux;
 </div>
-<div class="diag-cap">图 10：Turbo VAE 滑窗解码（TurboVAED）。输出 clamp [0,1] 后写 u8 MP4。</div>
+<div class="diag-cap">图 11：Turbo VAE 滑窗解码（TurboVAED）。输出 clamp [0,1] 后写 u8 MP4。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/model/turbo_vaed.py:777</code>（TurboVAED）· <code>MAGI-2-preview/inference/model/turbo_vaed.py:941</code>（_sliding_window_decode）· <code>MAGI-2-preview/inference/pipeline/inference_engine.py:691</code>（decode_video）</p>
 <table>
 <tr><th colspan="3">算子变量</th></tr>
 <tr><td>TurboVAED</td><td>(blocks) 128→256→512→512, (upsample) 2×2×2 时间 / pixel-shuffle 空间</td><td>8× 时间、16× 空间；无 AttentionBlock</td></tr>
@@ -552,7 +622,8 @@ flowchart TD
     class DEC key;
     class Z,W aux;
 </div>
-<div class="diag-cap">图 11：音频 VAE 解码（SAAudioFeatureExtractor / AudioAutoencoder）。模型侧音频 token 速率 25/s 与 VAE 原生 ~43Hz 由 config 对齐。</div>
+<div class="diag-cap">图 12：音频 VAE 解码（SAAudioFeatureExtractor / AudioAutoencoder）。模型侧音频 token 速率 25/s 与 VAE 原生 ~43Hz 由 config 对齐。</div>
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/model/sa_audio_vae.py:218</code>（AudioAutoencoder）· <code>MAGI-2-preview/inference/pipeline/audio_decoder.py:52</code>（SAAudioFeatureExtractor）</p>
 <table>
 <tr><th colspan="3">算子变量</th></tr>
 <tr><td>AudioAutoencoder</td><td>(sr) 44100, (downsample) 1024, (latent) 64</td><td>仅加载 pretransform.model.* 权重</td></tr>
@@ -617,8 +688,19 @@ flowchart TD
 </table>
 <p>关键设计：preview 与 refiner 默认 <code>ROUNDTRIP</code>（CPU 备份指针交换，O(1) 而非拷贝），因为 1080p 下两个模型任一都无法与对方激活共存于 80GB<sup><a href="#ref3">[3]</a></sup>；offload 模式由 4 个环境变量控制（text_enc/preview/refiner/vae）。</p>
 
-<h3 id="sec4-5">4.5 FA 稀疏与长序列</h3>
-<p>官方使用 FA3 varlen（cu_seqlens 切分打包序列）+ attention sink（1 token，"sh" 布局，FA3 内核内校正）；refiner 用 MagiAttention 的 range-based <code>flex_flash_attn</code>（q_ranges/k_ranges 表达窗口稀疏，支持 auto_range_merge / sparse_load）。diffusion 单次前向无 KV 缓存；上下文并行（Ulysses）把每 rank 注意力降到 O((S/8)²)。</p>
+<h3 id="sec4-5">4.5 FA 稀疏与稀疏度评估</h3>
+<p><b>是否稀疏——分阶段</b>：preview 为全局稠密 FA3 varlen（<code>window=-1</code>）+ attention sink；refiner 全部 30 层为 <b>range-based 稀疏注意力</b>（<code>flex_flash_attn</code>，掩码/范围构造见 3.6.1）。diffusion 单次前向无 KV 缓存；上下文并行（Ulysses）把每 rank 注意力降到 O((S/8)²)。</p>
+<table>
+<thead><tr><th>阶段</th><th>掩码/机制</th><th>稀疏度指标</th><th>说明</th></tr></thead>
+<tbody>
+<tr><td>preview（100 步）</td><td>FA3 varlen + sink，无窗口</td><td>稀疏度 <b>0%</b>（稠密）</td><td>注意力 O(S²)，单样本 S=58094</td></tr>
+<tr><td>refiner（5 步）</td><td>range 掩码：8×4×4 块、3D grid 半径 2 + 稠密尾部</td><td>QK 覆盖比 ≈<b>2.6%</b>（≈跳过 97.4% QK 对）</td><td>平均 K≈1.2 万 / 查询块（内部块 1.6 万）</td></tr>
+<tr><td>refiner 注意力 FLOPs</td><td>窗口 ~1.1e14/层（稠密 ~4.3e15/层）</td><td>削减 ≈<b>39×</b></td><td>是 S=1.03M 能跑的算力关键</td></tr>
+<tr><td>非均匀性</td><td>可见块数 27–125（三轴边界裁剪）</td><td>tile 负载不均</td><td><code>auto_range_merge</code>（range_merge）合并相同 K 模式；<code>sparse_load</code>（block_sparse）可开</td></tr>
+<tr><td>MoE 对照（非注意力）</td><td>12 头 × 256 专家 × top-6</td><td>激活单元 72/3072 = 2.3%；激活参数 ~6B/114B ≈ 5.3%</td><td>MAGI-2 的另一种"稀疏"维度</td></tr>
+</tbody>
+</table>
+<p>稀疏全部由官方 MagiAttention <code>flex_flash_attn</code> 承担（range 分块、非 4D bool 掩码），内核级支持 <code>auto_range_merge</code>（range_merge）与 <code>sparse_load</code>（block_sparse）两个稀疏开关，以及 <code>full_attn_layers</code> 逐层回退全注意力（当前为空，代码核实）。</p>
 
 <h3 id="sec4-6">4.6 少步蒸馏</h3>
 <p>官方明确：preview 与 refiner 均<b>未做步蒸馏</b>——base 版 100 preview + 5 refiner 步，蒸馏版（far fewer steps）官方标注"Coming soon"<sup><a href="#ref3">[3]</a></sup>。同家族 MagiHuman 采用蒸馏 + 潜空间超分 + Turbo VAE 达到 5s 256p / 2s / 单 H100<sup><a href="#ref2">[2]</a></sup>，可作为 MAGI-2 后续蒸馏路径的参考（非 MAGI-2 自身数据）。</p>

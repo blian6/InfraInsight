@@ -38,6 +38,14 @@ For HunyuanImage-3.0: item 2 is true (`build_2d_rope`, `CachedRoPE`,
 code and the official tech report (`assets/HunyuanImage_3_0.pdf` in the repo), not
 in the `Hunyuan-Image3.md` prompt guide.
 
+MAGI-2 Preview (Sand.ai, `ElementWiseFourierEmbed` / `get_coords` /
+`coords_mapping [L,9]`) is another **code-only** deep-dive case: the tech blog
+never mentions RoPE, but the dedicated non-standard module (per-token 3D
+coordinate element-wise Fourier embedding with `(ref−1)/(size−1)` rescale)
+satisfies item 2 → deep-dive warranted. Note the rotary dim may be **smaller than
+`head_dim`**: compute it as `axes × 2 × num_bands` (MAGI-2: 3×2×16 = 96 of
+head_dim 128, only the first 96 dims rotate).
+
 ## 2. Standard treatment (RoPE not specifically mentioned)
 
 For a plain 1D/2D/3D RoPE with nothing custom, do **not** add a dedicated
@@ -88,6 +96,10 @@ From code (`build_2d_rope`), not a generic formula:
 - `cos, sin` shapes: `[seq_len, n_elem]`, computed in fp32.
 - Derive the exact `n_elem` and per-axis `n_elem//4` pairs from the config
   (`attention_head_dim`) and verify against the `build_2d_rope` assert.
+- **Rotary dim may be < head_dim**: for coordinate / element-wise Fourier RoPE
+  the per-token embedding is `axes × 2 × num_bands` (MAGI-2: 3×2×16 = 96 for
+  head_dim 128); only the first 96 dims rotate. Read the band count (`dim//8`)
+  and the axis count directly from the module — never assume the full head_dim.
 
 ### 3.3 Position grid (image-aware)
 

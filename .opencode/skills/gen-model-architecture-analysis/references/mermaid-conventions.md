@@ -68,6 +68,16 @@ A mask-construction figure (nodes `tril` → `set_image_span` → `full_attn_spa
 `image_attn`) + a spec table of mask variants satisfies the per-figure spec-table
 rule while making the highest-variance part explicit.
 
+**Range / block-window masks (flex / sparse attention)**: when the model uses a
+sparse window (e.g. a refiner stage with `flex_flash_attn`, MAGI-2), the "mask"
+is NOT a 4D bool tensor but **index ranges** `q_ranges/k_ranges [N,2]`. Give it a
+dedicated subsection documenting the construction pipeline (token grid → block
+partition → block token ranges via cumsum → block reorder → per-query-block K
+union inside a 3D grid radius → dense tail for text/audio), the kernel knobs
+(`auto_range_merge` / `sparse_load` / `full_attn_layers`), and **quantify the
+sparsity** in the spec table (QK coverage ratio, attention FLOPs reduction vs
+dense, boundary/load non-uniformity). Always attach the code-path line.
+
 ### 1.2 Side/condition nodes: never wrap in a detached subgraph
 
 Condition / injection / auxiliary nodes (RoPE, KV-cache manager, tiling,
@@ -235,6 +245,22 @@ removed from the figure:
 - Section 2 **张量 dtype**: row = tensor → shape → dtype (bf16 main compute, fp32
   critical paths, int64 indices).
 - Reuse/merge with an existing module table when one already follows the figure.
+
+### 7.1 图后代码路径行（§3 关键模块必附）
+
+For every figure in the **关键模块** section, insert a code-path line after the
+`diag-cap` and before the spec table:
+
+```html
+<p class="code-path">代码路径：<code>MAGI-2-preview/inference/model/magi2_preview.py:1942</code>（MHCHandler）· <code>…</code></p>
+```
+
+- Format: `<仓根目录名>/<仓库内相对路径>:<行号>`（模块名），相对代码仓根、**包含仓根目录名**；
+  禁止本地绝对路径（`D:\…`、`/home/…`）。
+- The line number must point at the actual symbol (class/def) in the repo; verify with Grep
+  before delivery.
+- The `.code-path` line sits between caption and spec table, so it does not disturb the
+  per-figure spec-table assertion in `check_diagrams.mjs`.
 
 ## 8. Escape rules & HTML embedding
 
