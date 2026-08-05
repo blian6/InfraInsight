@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MAGI-2 Preview 架构分析 · 统一音视频 MoE 114B/6B 激活 · MagiMoE 12头×256专家×Top-6 · dim 3072/24头/40层（36稀疏）· refiner 4096/32头/30层窗口注意力 · 512×896→1088×1920 10s@25fps · 核心变化：单流统一主干 + mHC 多流共识 + 3D坐标Fourier RoPE + 无音频编码器</title>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', flowchart: { useMaxWidth: true } });
+</script>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; line-height: 1.75; margin: 0 auto; max-width: 1120px; padding: 24px; color: #1f2937; background: #fff; }
+  h1 { border-bottom: 3px solid #1668dc; padding-bottom: 8px; }
+  h2 { border-bottom: 1px solid #d1d5db; padding-bottom: 6px; margin-top: 2.2em; }
+  h3 { color: #1668dc; margin-top: 1.6em; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.92em; }
+  th, td { border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #eef3fc; }
+  .diag-cap { font-size: 0.85em; color: #6b7280; text-align: center; margin: 8px 0 8px; }
+  .mermaid { text-align: center; }
+  code { background: #f3f4f6; padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
+  .ref-list li { margin-bottom: 6px; }
+  sup a { text-decoration: none; color: #1668dc; font-weight: 600; }
+  .note { font-size: 0.9em; color: #4b5563; background: #f9fafb; border-left: 3px solid #c5cbd2; padding: 8px 12px; margin: 12px 0; }
+  .subtitle { font-size: 0.95em; color: #4b5563; margin-top: -8px; }
+  .toc { list-style: none; padding-left: 0; }
+  .toc li { margin-bottom: 4px; }
+  .toc a { color: #1668dc; text-decoration: none; }
+  .spec-table { margin-bottom: 24px; }
+  .offline-hint { font-size: 0.85em; color: #9aa0a6; }
+  .hl-item { margin-bottom: 18px; }
+  .hl-item b { color: #0b2b52; }
+</style>
+</head>
+<body>
+
+<h1>MAGI-2 Preview 架构分析</h1>
+<p class="subtitle">统一音视频 MoE 114B 总参 / 每 token 激活 ~6B · MagiMoE（12 latent 头 × 256 专家 × Top-6，中间 36 层稀疏） · preview dim 3072 / 24 头 / 40 层 · refiner dim 4096 / 32 头 / 30 层全窗口注意力 · Wan2.2-VAE 48 通道（8×16×16）→ Turbo VAE 4×16×16 · 512×896 → 1088×1920，10s@25fps · 核心变化：单流统一主干 + mHC 多流共识 + 3D 坐标 Fourier RoPE + 无音频编码器</p>
+<p class="offline-hint">提示：架构图由 Mermaid（CDN）渲染，离线打开时图不显示，但正文与表格均可读。</p>
+
+<h2 id="toc-title">目录</h2>
+<ul class="toc">
+<li><a href="#sec0">0. 模型介绍</a></li>
+<li><a href="#sec1">1. 技术亮点</a></li>
+<li><a href="#sec2">2. 整体架构</a></li>
+<li><a href="#sec3">3. 关键模块</a></li>
+<li><a href="#sec4">4. 推理优化</a></li>
+<li><a href="#sec5">5. 性能与加速数据</a></li>
+<li><a href="#sec6">6. 参考文献</a></li>
+</ul>
+
+<h2 id="sec0">0. 模型介绍</h2>
+<p>MAGI-2 Preview 是 Sand.ai 于 2026-08-05 发布的开源（Apache 2.0）统一音视频生成模型：约 114B 总参数、每 token 激活约 6B<sup><a href="#ref1">[1]</a></sup>。支持文本（T2V）与「文本+首帧图」（I2V）生成 10s 1080p 同步声音，两阶段：preview 去噪 → refiner 超分<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref3">[3]</a></sup>。继承 MagiHuman 单流统一 Transformer：三模态编码为同一条 token 序列、仅自注意力交互<sup><a href="#ref2">[2]</a></sup>，并落地 Ultra-Fine-Grained MoE（MagiMoE）：12 latent 头 × 每头 256 窄专家 × top-6，以 6B 激活支撑 114B 容量<sup><a href="#ref1">[1]</a></sup>。相对 MAGI-1：弃自回归分块改并行去噪<sup><a href="#ref5">[5]</a></sup>；引入 mHC 多流共识、3D 坐标 Fourier RoPE、attention gating/sink、逐 token 时间嵌入；推理端无音频编码器，音频纯噪声生成<sup><a href="#ref1">[1]</a></sup>，配蒸馏 Turbo VAE 滑窗解码。架构-系统-数据三轴协同（分层 Head Parallel、MagiMoE 运行时、MagiMuon、数据管线）支撑其 114B 可行<sup><a href="#ref1">[1]</a></sup>。</p>
+
+<h3>0.1 输入规格与序列长度</h3>
+<table>
+<thead>
+<tr><th>输入</th><th>name: [dims] (values)</th><th>序列长度</th></tr>
+</thead>
+<tbody>
+<tr><td>视频噪声潜变量（preview，512×896）</td><td>z: [C,T',H',W'] (48,32,32,56)</td><td>L_v = T'×H'×W' = 32×32×56 = 57344</td></tr>
+<tr><td>音频噪声潜变量（10s @ 25 token/s）</td><td>audio_latent: [L,C] (250,64)</td><td>L_a = 250</td></tr>
+<tr><td>文本特征（Qwen3.5-27B，结构化解说）</td><td>txt_feat: [B,T,C] (1,500,5120)</td><td>T ≈ 500（上限 7000）</td></tr>
+<tr><td>模型 token 序列（CFG-2 打包进序列维）</td><td>x: [S,C] (116188,5120)</td><td>S = 2×(57344+250+500) = 116188</td></tr>
+<tr><td>refiner 视频潜变量（1088×1920）</td><td>z_r: [C,T',H',W'] (48,63,68,120)</td><td>L_vr = 63×68×120 = 514080</td></tr>
+<tr><td>refiner token 序列（CFG-2，音频置空）</td><td>x_r: [S,C] (1029160,4096)</td><td>S = 2×(514080+500) = 1029160</td></tr>
+</tbody>
+</table>
+
+<h2 id="sec1">1. 技术亮点</h2>
+<p>以下亮点综合自官方技术博客（一级来源）<sup><a href="#ref1">[1]</a></sup>、关联论文<sup><a href="#ref2">[2]</a></sup><sup><a href="#ref5">[5]</a></sup><sup><a href="#ref6">[6]</a></sup> 与代码逐行核实，每条 ≤200 字。</p>
+
+<div class="hl-item"><b>1.1 规模定位：114B 总参 / 每 token 激活 ~6B。</b>
+MoE 将模型容量与单 token 计算解耦：每个 token 只调用约 6B 参数，其余容量以专家池形式存储<sup><a href="#ref1">[1]</a></sup>。对视频生成尤为关键——数十万 spatiotemporal token 每步都要跑一遍去噪网络，若 114B 每步全激活，延迟与成本不可接受。114B 是容量，6B 是每次去噪步每 token 的激活计算量。</div>
+
+<div class="hl-item"><b>1.2 Ultra-Fine-Grained MoE（超细粒度专家）。</b>
+每个稀疏层把隐状态投影成 12 个 256 维 latent 头，每头维护 256 个窄专家（FFN 256→1280→256），每 token 每头选 top-6，即 12×6=72 个单元激活、12×256=3072 个候选<sup><a href="#ref1">[1]</a></sup>。不同表示子空间可独立组合专家，等价于「可独立选择与重组」的低维变换集合，而非整块宽 FFN。</div>
+
+<div class="hl-item"><b>1.3 Multi-Head LatentMoE + Head Parallel。</b>
+每头独立 router 与专家池；token 先沿头维分发，各头本地完成路由与专家计算。跨设备通信 ≈ N·H 且与 top-k 无关、形状固定可预分配，消除标准 token-choice MoE 随 k 增长的通信、负载失衡与动态元数据开销<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref6">[6]</a></sup>。</div>
+
+<div class="hl-item"><b>1.4 分层 Head Parallel（双带宽网络各司其职）。</b>
+跨节点用 InfiniBand 传固定形状的头分片激活；节点内用 NVLink 以 ZeRO/FSDP 方式分片专家权重、梯度与优化器状态，按需实例化、算完再分片<sup><a href="#ref1">[1]</a></sup>。这使得 3072 个窄专家单元能在多节点分层集群上训练与推理，无需任何单卡常驻整头专家库。</div>
+
+<div class="hl-item"><b>1.5 MagiMoE 执行运行时。</b>
+把「路由 → top-k → 按专家紧凑重排 → 融合分组专家 FFN → 路由加权合并」全链路联合优化<sup><a href="#ref1">[1]</a></sup>；路由分数用 FP32 保数值稳定、专家权重与主计算用 BF16；up/gate 投影与 SwiGLU7 融合以减少中间张量；aux-free expert bias 在独立 CUDA 流异步聚合统计，避免额外负载均衡 loss 干扰主目标。</div>
+
+<div class="hl-item"><b>1.6 MagiMuon 优化器（结构感知）。</b>
+针对 head×expert 矩阵批次做结构感知的 Muon 正交化：router gate 按 head 分组、专家 up/gate/down 把 head 与 expert 并入 batch 维，矩阵批次跨 rank 均衡分布<sup><a href="#ref1">[1]</a></sup>。与 Kimi K3 的 Per-Head Muon 思路相近但作用对象不同——前者针对注意力投影，MagiMuon 针对 Multi-Head MoE 的头局部专家矩阵<sup><a href="#ref9">[9]</a></sup>。</div>
+
+<div class="hl-item"><b>1.7 mHC 多流共识（Multi-Head Consensus）。</b>
+隐状态以 4 条并行流表示（adapter 宽 = 3072×4），每层用 phi_fused 单 GEMM 生成 h_pre/h_post/h_res 共识系数，Sinkhorn-Knopp 正则化残差 + sigmoid 仿射 + hyper-connect 在注意力/MLP 前后融合各流（代码核实；技术博客仅将 mHC 列为 Adam 参数族）。</div>
+
+<div class="hl-item"><b>1.8 单流统一主干 + 无音频编码器。</b>
+文本、视频、音频同序列、仅自注意力，全主干信息互通<sup><a href="#ref2">[2]</a></sup>。推理侧不加载音频编码器：音频 token 从纯噪声出发，仅凭文本条件经统一主干去噪生成，再用 Stable Audio Open VAE 解码，音画天然同步<sup><a href="#ref1">[1]</a></sup>。</div>
+
+<div class="hl-item"><b>1.9 3D 坐标 Element-Wise Fourier RoPE。</b>
+每个 token 携带 [t,h,w]+原/参考尺寸 9 维坐标，按 (ref−1)/(size−1) 缩放、空间中心对齐后投影到傅里叶频带，只旋转头维前 96/128 维。训练分辨率/帧率之外的推理可通过 ref 尺寸插值外推，天然支持分辨率泛化（"extra"/"inter" 两种模式）。</div>
+
+<div class="hl-item"><b>1.10 数据管线：从过滤陷阱到生产 + 标注。</b>
+不再以「当前模型是否易生成」为入选标准，保留复杂运动、多镜、字幕与复杂音频，并用可扩展多模态标注把主体/动作/镜头/对话/音效写进训练信号<sup><a href="#ref1">[1]</a></sup>。观察到的跨镜身份一致、台词伴随字幕等能力来自数据保留的结构关系，而非专用模块。</div>
+
+<div class="hl-item"><b>1.11 两阶段生成 + 蒸馏解码器。</b>
+512×896 preview（100 步 FlowUniPC）→ 1088×1920 refiner（5 步、全层窗口注意力）<sup><a href="#ref3">[3]</a></sup>；Turbo VAE 蒸馏解码器（3+5 帧滑窗、8× 时间上采样、单 rank）与 Stable Audio VAE 出片；roundtrip 指针交换式 offload 让双模型可在 8×80GB 上按阶段换入换出。</div>
+
+<h2 id="sec2">2. 整体架构</h2>
+<p>MAGI-2 Preview 是 rectified-flow 速度（velocity）预测的统一音视频生成模型（代码详见<sup><a href="#ref4">[4]</a></sup>）。preview 阶段把视频潜变量（48 通道，8×16×16 压缩）、音频噪声 token（64 维，25 token/s）与文本特征（5120 维）拼成同一条 token 序列，由单流 Transformer（40 层，36 层为 Multi-Head MoE）去噪 100 步（CFG 视频 5.0 / 音频 7.0，shift 7.0）；refiner 阶段把 preview 潜变量 2× 时间插值 + 加噪（σ≈0.22）后，由 30 层 4096 维、全层窗口注意力的 dense Transformer 精修 5 步（CFG 2.0，shift 5.0）。最终视频走蒸馏 Turbo VAE 滑窗解码，音频走 Stable Audio Open VAE 解码后 mux 进 MP4<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref3">[3]</a></sup>。完整数据流见图 1。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    PROMPT["prompt"] -->|"tok"| QW["Qwen35_27B"]
+    QW -->|"txt_feat: [B,T,C] (1,500,5120)"| TXT["txt_feat"]
+
+    subgraph PV["PreviewStage"]
+        ZP["z_noise"] -->|"z: [C,T,H,W] (48,32,32,56)"| PA["PreAdapter"]
+        TXT -.->|"txt_feat: [B,T,C] (1,500,5120)"| PA
+        PA -->|"x: [S,C] (116188,12288)"| TB["TransformerBlock ×40"]
+        TB -->|"x: [S,C] (116188,12288)"| POA["PostAdapter"]
+        POA -->|"z: [C,T,H,W] (48,32,32,56)"| ZPV["z_preview"]
+        POA -->|"audio_latent: [L,C] (250,64)"| AL["audio_latent"]
+    end
+
+    subgraph RF["RefinerStage"]
+        INT["InterpolateNoise"] -->|"z: [C,T,H,W] (48,63,68,120)"| RTB["TransformerBlock ×30"]
+        TXT -.->|"txt_feat"| RTB
+        RTB -->|"z: [C,T,H,W] (48,63,68,120)"| ZRD["z_refined"]
+    end
+
+    ZPV -->|"z: [C,T,H,W] (48,32,32,56)"| INT
+    ZRD -->|"z: [C,T,H,W] (48,63,68,120)"| TVD["TurboVAED"]
+    TVD -->|"video: [C,F,H,W] (3,250,1088,1920)"| VID["video"]
+    AL -->|"audio_latent: [L,C] (250,64)"| ADV["SAAudioVAE"]
+    ADV -->|"audio: [N] (441000)"| AUD["audio"]
+
+    class TB,RTB core;
+    class QW,PA,POA,TVD,ADV key;
+    class ZP,ZPV,AL,INT,ZRD,TXT,VID,AUD aux;
+</div>
+<div class="diag-cap">图 1：MAGI-2 Preview 两阶段生成数据流（shape 标注；dtype 见规格表）。preview 512×896（潜变量 32×32×56）→ refiner 1088×1920（潜变量 63×68×120）；音频仅由 preview 去噪，refiner 音频置空<sup><a href="#ref3">[3]</a></sup>。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>TransformerBlock ×40（preview）</td><td>(layers) 40, (mm_layers) [0,1,38,39], (moe_layers) 2–37（36 层稀疏）</td><td>单流主干，mHC 内嵌，图 2 展开</td></tr>
+<tr><td>TransformerBlock ×30（refiner）</td><td>(layers) 30, (local_attn) 全部 30 层窗口注意力, (mm_layers) [0,1,28,29]</td><td>dense MLP，无 MoE/mHC，图 7 展开</td></tr>
+<tr><td>PreAdapter / PostAdapter</td><td>(in) 视频 48 / 音频 64 / 文本 5120 → (adapter_dim) 12288; 输出视频 48 / 音频 64</td><td>fp32 Linear；virtual_width_factor = mHC num_stream = 4</td></tr>
+<tr><td>Qwen35-27B</td><td>(dim) 5120, (skip_layer) 2, (max_len) 7000, (only rank0)</td><td>取倒数第 3 层 hidden state，CP 组内广播</td></tr>
+<tr><td>TurboVAED</td><td>(window) first 3 + step 5, (temporal_upsample) 8×, (one rank)</td><td>蒸馏解码器，滑窗解码，图 8</td></tr>
+<tr><td>SAAudioVAE</td><td>(sr) 44100, (downsample) 1024, (latent) 64</td><td>仅解码；模型无音频编码器</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>x / z / audio_latent</td><td>[116188,12288] / [48,32,32,56] / [250,64]</td><td>bf16 主计算；噪声与 VAE I/O fp32</td></tr>
+<tr><td>txt_feat</td><td>[1,500,5120]</td><td>bf16（文本编码器输入/输出）</td></tr>
+<tr><td>video / audio</td><td>[3,250,1088,1920] / [441000]</td><td>fp32，clamp [0,1] 后写 u8</td></tr>
+</table>
+
+<h3 id="sec2-1">2.1 统一命名规格</h3>
+<p>维度符号：<code>B</code>=batch，<code>T</code>=文本长度，<code>C</code>=隐状态/通道维，<code>L</code>=序列长度，<code>N</code>=mHC 流数（=4）或 MoE 头数，<code>S</code>=注意力/序列长度，<code>Hn/D</code>=注意力头数/头维，<code>F/H/W</code>=像素帧/高/宽，<code>T'/H'/W'</code>=潜变量帧/高/宽。边标注统一为 <code>name: [dims] (values)</code>（无 dtype，dtype 一律放规格表）。「batch」在单流主干中被折叠进序列维（CFG cond/uncond 两个样本以 varlen 打包），因此模型输入是 2D <code>[S, C]</code>，由 <code>cu_seqlens=[0, S₁, S₁+S₂]</code> 切分。</p>
+
+<h3>2.2 全局规格表</h3>
+<table>
+<thead>
+<tr><th>维度</th><th>magi2_preview</th><th>magi2_refiner</th></tr>
+</thead>
+<tbody>
+<tr><td>参数量</td><td>~114B（每 token 激活 ~6B）</td><td>~7B</td></tr>
+<tr><td>层数</td><td>40</td><td>30</td></tr>
+<tr><td>hidden_size</td><td>3072</td><td>4096</td></tr>
+<tr><td>num_heads_q / num_heads_kv</td><td>24 / 24（GQA 全头，实为 MHA）</td><td>32 / 8（GQA）</td></tr>
+<tr><td>head_dim</td><td>128</td><td>128</td></tr>
+<tr><td>FFN / MoE</td><td>36 层 Multi-Head MoE（12 头 × 256 专家 × top-6，expert int 1280；+ 共享专家与模态专家 int 1280）+ 4 层 dense（swiglu7 int 8192）</td><td>dense MLP（swiglu7 int 10920）</td></tr>
+<tr><td>注意力</td><td>全局 FA3 varlen + attention sink（1 token）+ 标量 gating</td><td>全层窗口注意力（block 8×4×4，grid 半径 2，win 384）</td></tr>
+<tr><td>vae_stride / patch</td><td>[8,16,16] / [1,1,1]</td><td>[4,16,16] / [1,1,1]</td></tr>
+<tr><td>z_dim（潜变量通道）</td><td>48</td><td>48</td></tr>
+<tr><td>生成分辨率</td><td>512×896</td><td>1088×1920</td></tr>
+<tr><td>去噪步数 / shift</td><td>100 / 7.0</td><td>5 / 5.0</td></tr>
+<tr><td>CFG（视频 / 音频）</td><td>5.0 / 7.0</td><td>2.0 / 5.0（音频置空）</td></tr>
+<tr><td>MoE 路由</td><td>sigmoid + route_norm + route_scale 4.9 + aux-free expert bias</td><td>—（dense）</td></tr>
+</tbody>
+</table>
+
+<h3>2.3 shape 核算表（T2V，10s）</h3>
+<table>
+<thead>
+<tr><th>阶段</th><th>张量</th><th>形状</th><th>推导（对照代码）</th></tr>
+</thead>
+<tbody>
+<tr><td>preview 噪声</td><td>z</td><td>[48,32,32,56]</td><td>T'=(250−1)//8+1=32；H'=512//16=32；W'=896//16=56（inference_engine.py:417-424,237-238）</td></tr>
+<tr><td>preview token 序列</td><td>x</td><td>[116188,5120]</td><td>每样本 57344+250+500=58094；CFG-2 打包 ×2（preview_data_proxy.py total_token_num）</td></tr>
+<tr><td>adapter 输出（4 流）</td><td>x</td><td>[116188,12288]</td><td>adapter_dim = 3072×4 = 12288</td></tr>
+<tr><td>注意力 q/k/v</td><td>q,k,v</td><td>[116188,24,128]</td><td>num_heads_q=3072/128=24；varlen cu_seqlens 切两个样本</td></tr>
+<tr><td>refiner 噪声</td><td>z_r</td><td>[48,63,68,120]</td><td>32×2−1=63；1088//16=68；1920//16=120（trilinear 插值，inference_engine.py:590-595）</td></tr>
+<tr><td>refiner token 序列</td><td>x_r</td><td>[1029160,4096]</td><td>每样本 514080+0+500；CFG-2 ×2</td></tr>
+<tr><td>解码输出</td><td>video / audio</td><td>[3,250,1088,1920] / [441000]</td><td>Turbo VAE 8× 时间上采样；SA-1.0 44.1kHz 10s</td></tr>
+</tbody>
+</table>
+<p>精度策略：主计算 bf16；fp32 关键路径——噪声初始化、逐 token 时间嵌入、mHC 系数、MoE 路由分数、QK-Norm 输出、norm 统计量、适配器/输出层、VAE I/O 与最终 clamp（详见 4.3）。</p>
+
+<h2 id="sec3">3. 关键模块</h2>
+
+<h3 id="sec3-1">3.1 生成主干（TransformerLayer ×40，含 mHC）</h3>
+<p>preview 主干是单流 Transformer。输入 <code>[S,12288]</code> 即 4 条 3072 维并行流；每一层先把流展开，经 mHC 共识收缩成单流送入注意力，注意力输出再经 mHC 展开并与残差流混合，随后 MLP/MoE 前后重复同一「共识-收缩/展开」模式，最后拼回 <code>[S,12288]</code>。第 0/1/38/39 层为「模态混合层」（num_modality=3，norm/线性按 视频/音频/文本 三组专家分别作用），其余 36 层 num_modality=1 但 FFN 换成 Multi-Head MoE<sup><a href="#ref1">[1]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [S,C] (116188,12288)"| RS["reshape"]
+    RS -->|"s: [S,N,C] (116188,4,3072)"| MHC1["MHCPreAttn"]
+    MHC1 -->|"attn_in: [S,C] (116188,3072)"| ATT["Attention"]
+    ATT -->|"attn_out: [S,C] (116188,3072)"| MHC2["MHCPostAttn"]
+    MHC2 -->|"s: [S,N,C] (116188,4,3072)"| MHC3["MHCPreMLP"]
+    MHC3 -->|"mlp_in: [S,C] (116188,3072)"| MOE["MultiHeadMoE"]
+    MOE -->|"mlp_out: [S,C] (116188,3072)"| MHC4["MHCPostMLP"]
+    MHC4 -->|"s: [S,N,C] (116188,4,3072)"| RSH["reshape"]
+    RSH -->|"x: [S,C] (116188,12288)"| XO["x_out"]
+
+    ROPE["RoPE_3D"] -.->|"rope: [S,D] (116188,128)"| ATT
+    TIME["time_token"] -.->|"t: [S,D] (116188,64)"| X
+
+    class ATT,MOE core;
+    class MHC1,MHC2,MHC3,MHC4 key;
+    class X,XO,RS,RSH,ROPE,TIME aux;
+</div>
+<div class="diag-cap">图 2：preview 主干单层分解（TransformerLayer ×40）。mHC 为共识模块（图 6 展开），Attention 见图 3，MultiHeadMoE 见图 5；mm_layers 为 [0,1,38,39]。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>TransformerLayer ×40</td><td>(hidden) 3072, (num_stream) 4, (mhc) 开, (attn_gating) 开, (sinks) 1</td><td>mm_layers 用模态专家线性层</td></tr>
+<tr><td>MHCPreAttn / MHCPostAttn / MHCPreMLP / MHCPostMLP</td><td>(alpha_init) 0.01, (sk_iters) 20, (sk_eps) 1e-12</td><td>表达式见 3.5 规格表</td></tr>
+<tr><td>time_token</td><td>(time_channel_dim) 64, (fps) 3.125</td><td>逐 token 正弦时间嵌入，覆盖 x 前 64 通道</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>x / s</td><td>[116188,12288] / [116188,4,3072]</td><td>bf16（block 入口 .to(bf16)）</td></tr>
+<tr><td>attn_in / mlp_in</td><td>[116188,3072]</td><td>bf16；mHC 系数路径 fp32</td></tr>
+<tr><td>time_token</td><td>[116188,64]</td><td>fp32 生成，注入后随主流程</td></tr>
+</table>
+
+<h3 id="sec3-2">3.2 注意力内部（Attention）</h3>
+<p>注意力为 GQA（24q/24kv，head_dim 128）：多模态 RMSNorm 前置，融合 QKV 线性（3072→9216）与逐头标量门控 linear_g（3072→24）；Q/K 各自做头维 RMSNorm（输出 fp32）后按模态反置换，RoPE 只旋转头维前 96 维，再进入 FA3 varlen 注意力（带 sink token 与 Ulysses 上下文并行）。输出先乘 sigmoid(门控) 再 O 投影，全程 bf16 主计算。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    A["attn_in"] -->|"x: [S,C] (116188,3072)"| PN["pre_norm"]
+    PN -->|"x"| G["linear_g"]
+    PN -->|"x"| QKV["linear_qkv"]
+    QKV -->|"qkv: [S,C] (116188,9216)"| SP["split"]
+    SP -->|"q: [S,C] (116188,3072)"| QN["q_norm"]
+    SP -->|"k: [S,C] (116188,1536)"| KN["k_norm"]
+    SP -->|"v: [S,C] (116188,1536)"| IP["inv_permute"]
+    QN -->|"q: [S,Hn,D] (116188,24,128)"| IP
+    KN -->|"k: [S,Hn,D]"| IP
+    IP -->|"q,k,v: [B,S,Hn,D] (1,116188,24,128)"| ROT["RoPE_3D"]
+    ROT -->|"q_rot,k_rot"| FA["FA3_varlen_sink"]
+    FA -->|"out: [S,Hn,D]"| PM["permute"]
+    PM -->|"out"| GT["mul_sigmoid_g"]
+    GT -->|"out: [S,C] (116188,3072)"| PR["linear_proj"]
+    PR -->|"attn_out: [S,C] (116188,3072)"| OUT["attn_out"]
+    G -->|"g: [S,Hn] (116188,24)"| GT
+    SINK["sinks"] -.->|"sink: [1,Hn] (1,24)"| FA
+    CP["CP_all_to_all"] -.->|"cp=8"| FA
+    CO["coords"] -.->|"cos_sin"| ROT
+
+    class QKV,PR,FA core;
+    class PN,G,SP,QN,KN,GT key;
+    class A,OUT,IP,PM,SINK,CP,CO aux;
+</div>
+<div class="diag-cap">图 3：注意力内部（Attention，preview）。q_norm/k_norm 输出 fp32；FA3 在 Ulysses all-to-all 之后按 (S/8, 24, 128) 运行。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>pre_norm</td><td>MultiModalityRMSNorm, (eps) 1e-6</td><td>num_modality=3（mm_layers）或 1</td></tr>
+<tr><td>linear_qkv / linear_proj</td><td>(in) 3072 → 9216 / 3072 → 3072</td><td>融合 QKV 单 GEMM；模态专家线性</td></tr>
+<tr><td>q_norm / k_norm</td><td>(head_dim) 128, (out_dtype) fp32</td><td>逐头 RMSNorm，QK-Norm 风格</td></tr>
+<tr><td>RoPE_3D</td><td>(dim) 128, (rotate) 前 96 维, (base θ) 温度 10000</td><td>Element-Wise Fourier，见 3.3</td></tr>
+<tr><td>FA3_varlen_sink</td><td>(softcap) -1（关）, (sink) 1 token "sh", (window) (-1,-1)</td><td>flash_attn_3_cuda + sink 校正</td></tr>
+<tr><td>attn_gating</td><td>(out) 24 → sigmoid</td><td>逐头标量门控乘输出</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>x / qkv / out</td><td>[116188,3072] / [116188,9216] / [116188,3072]</td><td>bf16</td></tr>
+<tr><td>q_norm/k_norm 输出</td><td>[116188,24,128]</td><td>fp32（关键路径）</td></tr>
+<tr><td>g</td><td>[116188,24]</td><td>bf16 线性、sigmoid 后 fp32</td></tr>
+<tr><td>sink</td><td>[1,24]</td><td>fp32 可学习参数</td></tr>
+</table>
+
+<h4>3.2.1 注意力掩码与 varlen</h4>
+<p>MAGI-2 不使用显式 4D 掩码，而是以 <b>varlen（cu_seqlens）+ 全双向注意力</b> 处理序列：CFG 的 cond/uncond 两个样本被打包成一条长序列（cu_seqlens=[0, S₁, S₁+S₂]），每个样本内部视频/音频/文本 token 之间全可互相 attend<sup><a href="#ref1">[1]</a></sup>。掩码变体事实上仅两类：①preview 全双向（无条件掩码，依赖 varlen 切分，sink token 加入每个样本头部提供全局锚点）；②refiner 窗口注意力（q_ranges/k_ranges 限定每块可见 K 范围，见 3.6）。与 AR 模型不同，这里没有 KV 缓存/截断——每次去噪步都是全新前向。</p>
+
+<h3 id="sec3-3">3.3 位置编码（Element-Wise Fourier 3D RoPE，深挖）</h3>
+<p>MAGI-2 采用非标准坐标式 RoPE：<code>ElementWiseFourierEmbed</code> 直接消费每 token 的 9 维坐标 <code>[t, h, w, T, H, W, ref_T, ref_H, ref_W]</code>，先算缩放 <code>scale=(ref−1)/(size−1)</code>（对视频 "extra" 模式 scale=1，"inter" 模式把空间坐标缩到 32×32 参考），对 h/w 做中心对齐（时间轴不居中），再投影到倒频带宽 <code>bands=1/10000^(i/16)</code>（16 个频带），输出 <code>[S, 3·2·16=96]</code>，在注意力中 <code>tensor_split</code> 出 cos/sin 各 <code>[S,48]</code>，以 half-split 旋转 q/k 头维前 96 维（后 32 维不旋转）。音频坐标按 <code>magic_audio_ref_t=(L_a−1)//8+1</code> 压缩到视频时间轴上，文本坐标加负偏移对齐在视频之后，参考图像坐标放在 t_off=T'+2+k 处。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    C["coords_mapping"] -->|"coords: [S,9] (116188,9)"| SPL["split_xyz_sizes_refs"]
+    SPL -->|"[S,3] t,h,w"| CENT["center_align"]
+    SPL -->|"[S,3] sizes"| SC["scales"]
+    SPL -->|"[S,3] refs"| SC
+    CENT -->|"[S,3]"| PR["freq_proj"]
+    SC -.->|"[S,3]"| PR
+    FB["bands"] -.->|"[16]"| PR
+    PR -->|"sin+cos: [S,3,16]"| CAT["concat_flatten"]
+    CAT -->|"rope: [S,96] (116188,96)"| TS["tensor_split"]
+    TS -->|"cos: [S,48]"| APP["apply_rotary"]
+    TS -->|"sin: [S,48]"| APP
+    QK["q_k"] -->|"q,k: [S,Hn,D] (116188,24,128)"| APP
+    APP -->|"q_rot,k_rot: [S,Hn,D]"| FA["FA3"]
+
+    class FA core;
+    class PR key;
+    class C,SPL,CENT,SC,FB,CAT,TS,APP,QK aux;
+</div>
+<div class="diag-cap">图 4：Element-Wise Fourier 3D RoPE（坐标 → 频带投影 → cos/sin → 旋转 q/k 前 96/128 维）。位置网格与插值模式见规格表。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>coords_mapping</td><td>(dim) 9 = (t,h,w,T,H,W,ref_T,ref_H,ref_W)</td><td>视频/音频/文本/参考图各按坐标布局生成</td></tr>
+<tr><td>scales</td><td>(ref−1)/(size−1)；ref==size==1 时置 1</td><td>分辨率泛化核心；"extra" 视频 scale=1，"inter" 缩到 32×32</td></tr>
+<tr><td>center_align</td><td>中心 (size−1)/2，仅 h/w</td><td>时间轴不居中</td></tr>
+<tr><td>bands</td><td>(num_bands) 16 = dim//8, (temperature) 10000</td><td>倒频率：1/10000^(i/16)</td></tr>
+<tr><td>apply_rotary</td><td>(ro_dim) 96 = 48×2, (rotate) half-split</td><td>仅 q/k，fp32 旋转；头维后 32 维不旋转</td></tr>
+<tr><td>坐标布局</td><td>音频 ref_t=(L_a−1)//8+1；文本 offset −T；参考图 t_off=T'+2+k</td><td>把音频对齐视频时间轴；视频以 25fps / 潜变量 3.125fps 计</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>coords_mapping</td><td>[116188,9]</td><td>fp32</td></tr>
+<tr><td>rope / cos / sin</td><td>[116188,96] / [116188,48] / [116188,48]</td><td>fp32</td></tr>
+<tr><td>q / k</td><td>[116188,24,128]</td><td>bf16 主计算，旋转在 fp32 完成</td></tr>
+</table>
+<p>与标准 RoPE 对照：RoFormer 为 1D half-split、base 10000<sup><a href="#ref16">[16]</a></sup>；LLaMA 为 1D interleaved；MAGI-2 为「坐标驱动的 3D 逐元素傅里叶」——不依赖预计算位置表，而是在线用每 token 实际坐标生成，天然支持任意分辨率/帧率与 I2V 的参考图时间偏移。</p>
+
+<h3 id="sec3-4">3.4 Ultra-Fine-Grained Multi-Head MoE（MultiHeadMoELayer / CoreMultiHeadMoE）</h3>
+<p>稀疏层先 split_linear 把单流 [S,3072] 投影到路由表示，reshape 成 12 个 256 维头；经 Head-Parallel 的 <code>ep_dispatch</code>（按头维 all-to-all，ep=8，头补到 16 后每 rank 2 头）把各头分发给其 owner；每头独立 router（gate 参数 [Hd,E,d_head]，sigmoid + aux-free expert bias 参与 top-6 选择），top-6 概率 L1 归一后 ×4.9；随后全局排序（CSR gather_ids/offsets）驱动融合分组专家 FFN（W_gate/W_up [E,256,1280] + SwiGLU7 + W_down [E,1280,256]），加权合并后 <code>ep_undispatch</code> 回收，merge_linear 映射回 3072 维，再与「共享专家 + 模态专用共享专家」输出相加<sup><a href="#ref1">[1]</a></sup>。专家权重（gate/up/down）只存于其 owner rank，装载时按 shard 直读自己的切片。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    N["pre_norm"] -->|"x: [S,C] (116188,3072)"| SPL["split_linear"]
+    SPL -->|"x~: [S,C]"| RS["reshape"]
+    RS -->|"x_heads: [S,Hd,Dh] (116188,12,256)"| EPD["ep_dispatch"]
+    EPD -->|"local_heads"| ROUTE["route_top6"]
+    ROUTE -->|"probs,idx: [Hd,S,6]"| SORT["global_sort"]
+    SORT -->|"gather_ids,offsets"| FFN["FusedGroupedExpertFFN"]
+    EPD -->|"local_heads"| FFN
+    FFN -->|"y_heads"| EPU["ep_undispatch"]
+    EPU -->|"y_heads: [S,12,256]"| MRG["merge_linear"]
+    MRG -->|"y: [S,C]"| ADD["add"]
+    SH["shared_expert"] -->|"y_shared: [S,C]"| ADD
+    ADD -->|"mlp_out: [S,C] (116188,3072)"| OUT["out"]
+    BIAS["expert_bias"] -.->|"[Hd,E]"| ROUTE
+
+    class FFN core;
+    class SPL,ROUTE,MRG,SH key;
+    class N,RS,EPD,SORT,EPU,ADD,OUT,BIAS aux;
+</div>
+<div class="diag-cap">图 5：Multi-Head MoE（MultiHeadMoELayer，preview 36 层）。ep_dispatch/ep_undispatch 为固定形状 head-parallel all-to-all；路由（灰）非计算核心，专家 GEMM（红）为核心。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>split_linear / merge_linear</td><td>(in) 3072 → 3072</td><td>投影路由表示（fp32 权重）</td></tr>
+<tr><td>CoreMultiHeadMoE</td><td>(num_heads) 12, (num_experts) 256, (top_k) 6, (d_head) 256, (d_expert) 1280</td><td>每 token 激活 12×6=72 单元 / 3072 候选</td></tr>
+<tr><td>router</td><td>(score_func) sigmoid, (route_norm) 开, (route_scale) 4.9, (bias) aux-free</td><td>top-6 用偏置、概率用无偏分数，L1 归一</td></tr>
+<tr><td>FusedGroupedExpertFFN</td><td>W_gate/W_up [E,256,1280] + SwiGLU7 + W_down [E,1280,256]</td><td>gate/up 融合，swiglu7 钳位 ±7、α=1.702</td></tr>
+<tr><td>共享专家</td><td>(int) 1280 共享 + 1280 模态专用</td><td>每层固定激活，缓解稀疏冷启动</td></tr>
+<tr><td>ep_dispatch</td><td>(ep) 8, (heads/rank) 16/8=2</td><td>头补到 16；每 rank 只读自己专家切片（装载时直读）</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>x / x~ / y</td><td>[116188,3072]</td><td>bf16</td></tr>
+<tr><td>router_logits / probs</td><td>[12,116188,256] / [12,116188,6]</td><td>fp32（数值稳定关键路径）</td></tr>
+<tr><td>gate / W_gate / W_up / W_down</td><td>fp32 / bf16 / bf16 / bf16</td><td>gate 存 fp32</td></tr>
+</table>
+
+<h3 id="sec3-5">3.5 mHC 多流共识（MHCHandler）</h3>
+<p>mHC 是 MAGI-2 的类 AdaLN 机制（技术博客仅列为 Adam 参数族）。每层把 [S,12288] 看成 4 条 3072 维流：先 <code>mhc_norm</code> 归一拼接流并乘 <code>phi_fused [12288,24]</code> 得 <code>h_pre/h_post/h_res</code>（4+4+16）；h_pre 经 sigmoid 仿射后按流加权求和（einsum "tn,tnc→tc"）把 4 流收缩成单流；注意力/MLP 输出再与残差流经 hyper-connect 混合——<code>s'[i] = h_post[i]·out + Σⱼ h_res[i,j]·res[j]</code>，其中 h_res 是 Sinkhorn-Knopp 迭代 20 次归一化的共识矩阵，h_post 为 sigmoid 仿射，从而让 4 条并行流在每层两次互相「共识」，而不是简单地求和或拼接。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    S["s"] -->|"s: [S,N,C] (116188,4,3072)"| FL["flatten"]
+    FL -->|"[S,NC] (116188,12288)"| NORM["mhc_norm"]
+    NORM -->|"[S,NC]"| PHI["phi_fused_GEMM"]
+    PHI -->|"h: [S,24] (116188,24)"| SPL["split"]
+    SPL -->|"h_pre: [S,N]"| SA["sigmoid_affine"]
+    SPL -->|"h_post: [S,N]"| SK1["sinkhorn_affine"]
+    SPL -->|"h_res: [S,N,N]"| SK2["sinkhorn_affine"]
+    SA -->|"h_pre"| APPLY["apply_hpre"]
+    S -->|"s: [S,N,C]"| APPLY
+    APPLY -->|"attn_in: [S,C] (116188,3072)"| IN["attn_mlp_out"]
+    IN -->|"out: [S,C]"| HC["hyper_connect"]
+    SK1 -.->|"h_post"| HC
+    SK2 -.->|"h_res"| HC
+    S -.->|"res: [S,N,C]"| HC
+    HC -->|"s: [S,N,C] (116188,4,3072)"| S2["s_next"]
+
+    class PHI key;
+    class S,FL,NORM,SPL,SA,SK1,SK2,APPLY,IN,HC,S2 aux;
+</div>
+<div class="diag-cap">图 6：mHC 多流共识（MHCHandler）。每层在注意力前（pre_attn）与 MLP 前（pre_mlp）各做一次「收缩」，注意力/MLP 后（post_attn/post_mlp）各做一次「展开混合」。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>mhc_norm</td><td>(dim) 12288, (num_modality) 3/1, (out_dtype) fp32</td><td>拼接流归一，weight 偏置 +1</td></tr>
+<tr><td>phi_fused_GEMM</td><td>[12288] × [12288,24] → [24]</td><td>单 GEMM 一次出 h_pre/h_post/h_res</td></tr>
+<tr><td>sigmoid_affine</td><td>matmul_scale=1/√(N·C)，sigmoid_scale 1.0（pre）/ 2.0（post）</td><td>h_pre/h_post = σ(α·h+b)</td></tr>
+<tr><td>sinkhorn_affine</td><td>(iters) 20, (eps) 1e-12</td><td>h_res 双随机归一（行/列交替）</td></tr>
+<tr><td>apply_hpre</td><td>einsum "tn,tnc→tc"</td><td>4 流按 h_pre 加权收缩为单流</td></tr>
+<tr><td>hyper_connect</td><td>s'[i] = h_post[i]·out + Σⱼ h_res[i,j]·res[j]</td><td>展开 + 跨流残差共识</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>s / s_next</td><td>[116188,4,3072]</td><td>bf16</td></tr>
+<tr><td>h_pre / h_post / h_res</td><td>[116188,4] / [116188,4] / [116188,4,4]</td><td>fp32（关键路径）</td></tr>
+<tr><td>phi_fused / alpha / bias</td><td>[12288,24] / [1] / [N] 或 [N,N]</td><td>fp32 参数</td></tr>
+</table>
+
+<h3 id="sec3-6">3.6 refiner 主干（TransformerLayer ×30，窗口注意力）</h3>
+<p>refiner 是 preview 的「系列差异」：dense MLP（swiglu7，int 10920）、无 MoE/mHC、无逐 token 时间嵌入；GQA 32q/8kv；全部 30 层用 <b>窗口注意力</b>。token 先按 8×4×4 块重排（block order），视频块以 3D grid（半径 2,2,2，即 125 块 ≈1.6 万邻域 K）限定可见范围，音频/文本等尾部 token 以 dense 块与视频互见；<code>FFAHandler</code> 携带 q_ranges/k_ranges 交给 <code>flex_flash_attn_with_cp</code>（MagiAttention range-based 内核，支持 auto_range_merge / sparse_load）。refiner 处理 1088×1920 的 5.14e5 视频 token，窗口注意力把注意力计算量降到稠密的 ~3%。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [S,C] (1029160,4096)"| PN["pre_norm"]
+    PN -->|"x"| QKV["linear_qkv"]
+    QKV -->|"qkv: [S,C] (1029160,16896)"| SPL["split"]
+    SPL -->|"q,k: [S,Hn,D] (1029160,32,128)"| ROT["RoPE"]
+    SPL -->|"v"| WATT["flex_attn_window"]
+    ROT -->|"q_rot,k_rot"| WATT
+    WATT -->|"out"| PR["linear_proj"]
+    PR -->|"attn_out: [S,C]"| ADD1["add"]
+    X -->|"x"| ADD1
+    ADD1 -->|"x"| M["MLP"]
+    M -->|"mlp_out"| ADD2["add"]
+    ADD1 --> ADD2
+    ADD2 -->|"x: [S,C] (1029160,4096)"| OUT["out"]
+    FFA["FFAHandler"] -.->|"q_ranges,k_ranges"| WATT
+
+    class QKV,PR,WATT,M core;
+    class PN,SPL,ROT key;
+    class X,ADD1,ADD2,OUT,FFA aux;
+</div>
+<div class="diag-cap">图 7：refiner 主干单层（TransformerLayer ×30）。窗口注意力基于 8×4×4 块的 3D grid（半径 2），尾部 dense 上下文块与视频互见。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>TransformerLayer ×30</td><td>(hidden) 4096, (q/kv) 32/8, (mm_layers) [0,1,28,29]</td><td>dense MLP；残差 + pre_norm，无 mHC</td></tr>
+<tr><td>window 注意力</td><td>(block_t_size) 8, (block_size) 4, (radius) (2,2,2), (win_size) 384, (mode) grid</td><td>每查询块 K≈125×128≈1.6e4，稠密 ~3%</td></tr>
+<tr><td>FFAHandler</td><td>q_ranges/k_ranges/attn_type_map, (auto_range_merge) 开, (sparse_load) 关</td><td>MagiAttention range-based flex attention</td></tr>
+<tr><td>MLP</td><td>(int) 10920, (up) 21840, (act) swiglu7</td><td>up_gate 融合投影</td></tr>
+<tr><td>vae_stride / patch</td><td>[4,16,16] / [1,1,1]</td><td>潜变量 63×68×120</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>x / qkv / out</td><td>[1029160,4096] / [1029160,16896] / [1029160,4096]</td><td>bf16</td></tr>
+<tr><td>q/k</td><td>[1029160,32,128]</td><td>bf16，RoPE fp32</td></tr>
+<tr><td>q_ranges / k_ranges</td><td>[~num_blocks,2]</td><td>int32</td></tr>
+</table>
+
+<h3 id="sec3-7">3.7 文本编码器（Qwen3.5-27B）</h3>
+<p>文本特征来自 Qwen3.5-27B 的第 <code>L−3</code> 层（skip_layer=2）隐藏态，输出 5120 维；结构化长解说（最大 7000 token，含 subjects/timeline/audio 字段）由提示词增强 LLM 生成后送入。文本编码只在 CP 组的 rank0 执行（默认 CPU 常驻、用时换入），结果经广播同步给其余 rank<sup><a href="#ref3">[3]</a></sup>。I2V 时对 prompt 中 <code>&lt;Figure N&gt;</code> 跨度做池化得到参考图 special token，作为该图 patch 的前缀嵌入。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    P["prompt"] -->|"tok: [1,T]"| T["Qwen3_5TextModel"]
+    T -->|"hidden[-3]: [B,T,C] (1,500,5120)"| OUT["txt_feat"]
+    T -->|"pool Figure span"| SP["special_token"]
+    SP -->|"[1,5120]"| S2["ref_image_token"]
+
+    class T key;
+    class P,OUT,SP,S2 aux;
+</div>
+<div class="diag-cap">图 8：文本编码路径（Qwen35TextEncoder）。仅 cp rank0 运行，DistBroadcaster 广播到 cp 组。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>Qwen3.5-27B</td><td>(params) ~27B, (hidden) 5120, (max_len) 7000</td><td>skip_layer=2 → hidden_states[-(3)]</td></tr>
+<tr><td>广播</td><td>(src) cp rank0, (dtype) bf16</td><td>DistBroadcaster</td></tr>
+<tr><td>special_token</td><td>池化 <code>&lt;Figure N&gt;</code> 跨度均值</td><td>I2V 参考图前缀</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>txt_feat</td><td>[1,500,5120]</td><td>bf16（load 时 cast）</td></tr>
+</table>
+
+<h3 id="sec3-8">3.8 视频 VAE（Wan2.2，仅编码参考图）</h3>
+<p>视频 VAE 复用 Wan2.2（48 通道，patchify 2× + 3 次空间 2× 下采样 = 16× 空间、两次时间 2× = 4× 时间）<sup><a href="#ref12">[12]</a></sup>。在本仓库中它只承担 I2V 参考图的编码（encode 参考图 → [48,1,H',W']），不做任何解码；主解码交给蒸馏 Turbo VAE（3.9）。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    IMG["ref_image"] -->|"img: [C,F,H,W] (3,1,512,896)"| ENC["Encoder3d"]
+    ENC -->|"z: [C,1,H,W] (48,1,32,56)"| OUT["ref_image_feat"]
+
+    class ENC key;
+    class IMG,OUT aux;
+</div>
+<div class="diag-cap">图 9：视频 VAE 编码路径（Wan2_2_VAE.encode）。参考图 letterbox 到生成分辨率后编码，与 special token 一起注入主干。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>Encoder3d</td><td>(dim) 160, (z_dim) 48, (spatial) 16×, (temporal) 4×</td><td>causal chunked 编码（CACHE_T=2）</td></tr>
+<tr><td>ref_image_type</td><td>"original"：长边对齐生成尺寸</td><td>letterbox 不裁剪（边缘是条件线索）</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>img / z</td><td>[3,1,512,896] / [48,1,32,56]</td><td>fp32 输入，bf16 计算，广播 fp32</td></tr>
+</table>
+
+<h3 id="sec3-9">3.9 Turbo VAE 解码器（TurboVAED）</h3>
+<p>Turbo VAE 是蒸馏的 decoder-only 视频解码器（TurboV3-Wan22-TinyShallow，~2GB）<sup><a href="#ref18">[18]</a></sup>：3 个 up-block 提供 8× 时间 + 16× 空间上采样（含 2× 时间 conv 与 pixel-shuffle 空间上采样），带 48 通道 per-channel mean/std 反归一化。解码用时间滑窗：首窗 3 帧、步长 5 帧、1 帧重叠，避免整段 1088×1920 激活常驻；仅 CP 组 rank0 执行，块输出可写 CPU 防 OOM。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    Z["z"] -->|"z: [C,T,H,W] (48,63,68,120)"| SL["sliding_window"]
+    SL -->|"chunks first3 step5"| D3["Decoder3d"]
+    D3 -->|"video: [C,F,H,W] (3,250,1088,1920)"| OUT["video"]
+
+    class D3 core;
+    class SL key;
+    class Z,OUT aux;
+</div>
+<div class="diag-cap">图 10：Turbo VAE 滑窗解码（TurboVAED）。输出 clamp [0,1] 后写 u8 MP4。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>TurboVAED</td><td>(blocks) 128→256→512→512, (upsample) 2×2×2 时间 / pixel-shuffle 空间</td><td>8× 时间、16× 空间；无 AttentionBlock</td></tr>
+<tr><td>滑窗</td><td>(first_chunk) 3, (step) 5, (overlap) 1 帧 = 4 像素帧</td><td>块输出 CPU offload 选项</td></tr>
+<tr><td>归一化</td><td>48 通道 mean/std 反归一化</td><td>preview 8× 时间步进解码</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>z / video</td><td>[48,63,68,120] / [3,250,1088,1920]</td><td>bf16 计算，输出 fp32→u8</td></tr>
+</table>
+
+<h3 id="sec3-10">3.10 音频 VAE（stable-audio-open-1.0）</h3>
+<p>音频潜变量 [L,64] 由 Stable Audio Open VAE 解码（Oobleck 结构：stride 卷积栈、weight-norm、Snake 激活、latent 64 维；44.1kHz / 1024× 下采样）<sup><a href="#ref14">[14]</a></sup>。MAGI-2 无音频编码器，因此 ref_audio_feat 恒为空，音频完全由噪声 + 文本条件经统一主干生成；解码后 sinc 重采样到 44.1kHz 与视频 mux<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref3">[3]</a></sup>。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    Z["audio_latent"] -->|"z: [L,C] (250,64)"| DEC["OobleckDecoder"]
+    DEC -->|"wave: [N] (441000)"| W["audio"]
+
+    class DEC key;
+    class Z,W aux;
+</div>
+<div class="diag-cap">图 11：音频 VAE 解码（SAAudioFeatureExtractor / AudioAutoencoder）。模型侧音频 token 速率 25/s 与 VAE 原生 ~43Hz 由 config 对齐。</div>
+<table>
+<tr><th colspan="3">算子变量</th></tr>
+<tr><td>AudioAutoencoder</td><td>(sr) 44100, (downsample) 1024, (latent) 64</td><td>仅加载 pretransform.model.* 权重</td></tr>
+<tr><td>音频 token 速率</td><td>(audio_latent_fps) 25.0</td><td>250 token / 10s</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>z / wave</td><td>[250,64] / [441000]</td><td>fp32</td></tr>
+</table>
+
+<h2 id="sec4">4. 推理优化</h2>
+
+<h3 id="sec4-1">4.1 计算量与计算强度</h3>
+<p>按关键模块核算（preview 一前向，S=116188，即 CFG-2 已折叠进序列）：</p>
+<table>
+<thead>
+<tr><th>模块（§3）</th><th>算子清单</th><th>单算子 FLOPs</th><th>值（每层）</th></tr>
+</thead>
+<tbody>
+<tr><td>注意力（3.2）</td><td>QK^T + ·V</td><td>2·(2·Hn·S²·D)</td><td>1.66e14（≈87%）</td></tr>
+<tr><td></td><td>QKV+O 投影</td><td>8·S·C²</td><td>8.77e12</td></tr>
+<tr><td>Multi-Head MoE（3.4）</td><td>专家 gate/up/down</td><td>72·2·S·256·1280</td><td>5.48e12</td></tr>
+<tr><td></td><td>router gate</td><td>12·2·S·256²</td><td>1.83e11</td></tr>
+<tr><td></td><td>split/merge</td><td>4·S·C²</td><td>4.39e12</td></tr>
+<tr><td>共享专家（3.4）</td><td>共享 + 模态 fc1/fc2</td><td>4·S·3072·2560</td><td>3.65e12</td></tr>
+<tr><td>mHC（3.5）</td><td>phi GEMM + 收缩/混合</td><td>2·S·12288·24 + 向量</td><td>~7e10</td></tr>
+<tr><td>dense MLP（4 层）</td><td>up/down + swiglu7</td><td>4·S·3072·8192</td><td>1.17e13（dense 层）</td></tr>
+</tbody>
+</table>
+<p>每 MoE 层 ≈ 1.9e14 FLOPs（注意力占 ~87%）；40 层 ≈ 7.5e15/前向；preview 100 步 ≈ 7.5e17 ≈ <b>0.75 EFLOPs</b>。refiner（S=1029160，窗口 K≈1.6e4）每层 ≈ 4.6e14（窗口注意力 1.35e14 + QKV/O 1.38e14 + MLP 1.84e14），30 层 × 5 步 ≈ <b>0.07 EFLOPs</b>。两阶段合计 ≈ 0.82 EFLOPs，preview 占绝对主导（~11×，因为 100 步）。</p>
+<p>计算强度：权重复用 ≈ 2S（bf16）≈ 1.16e5 FLOPs/byte，即便 cp=8 后每 rank S/8≈1.45e4 也有 ~2.9e4 ≫ H100 平衡点（~295），结论为<b>计算受限</b>——优化重点是减 FLOPs（稀疏激活、步蒸馏、序列并行降 S²）。</p>
+
+<h3 id="sec4-2">4.2 多卡并行（通信量理论）</h3>
+<p>8× Hopper，cp_size=8、ep_size=8、dp=1（单样本）。</p>
+<table>
+<thead>
+<tr><th>策略</th><th>机制</th><th>每层每 rank 通信量</th><th>特点</th></tr>
+</thead>
+<tbody>
+<tr><td>Ulysses CP-8（注意力，官方）</td><td>all-to-all head↔seqlen（scatter_seqlen_gather_head / 反向）</td><td>≈ 2·(S/8)·H·c ≈ 178MB ×2</td><td>序列越长越优；每 rank 注意力 O((S/8)²)</td></tr>
+<tr><td>Head Parallel EP-8（MoE，官方）</td><td>固定形状头分片 all-to-all（ep_dispatch/undispatch）</td><td>≈ 2·(S/8)·(M·D)·c ≈ 238MB</td><td>O(1) 与 top-k 无关、形状可预分配</td></tr>
+<tr><td>标准 token-choice EP（对照）</td><td>动态 all-to-all</td><td>∝ N·k·H（k=6 时 ~6×）</td><td>随 k 增长、负载失衡、元数据同步</td></tr>
+<tr><td>roundtrip offload（官方）</td><td>H2D/D2H 权重指针交换</td><td>每相位 ~228GB/8</td><td>显存换带宽，仅活动阶段驻留</td></tr>
+</tbody>
+</table>
+<p>每前向 8 rank 合计移动 ≈ 40×356MB（注意力）+ 36×238MB（MoE）≈ 23GB/rank/前向；与算力相比通信可被流水线/异步重叠。分层 Head Parallel 训练期把跨节点流量固定为头分片，节点内 NVLink 做专家状态再分片<sup><a href="#ref1">[1]</a></sup>。</p>
+
+<h3 id="sec4-3">4.3 低精量化</h3>
+<p>主计算 bf16（params_dtype=bfloat16，swiglu7/MoE/注意力均 bf16）。fp32 关键路径：噪声初始化、逐 token 时间嵌入（sinusoidal fp32）、mHC 全部系数与参数（phi_fused/alpha/bias fp32）、MoE router_logits 与 topk 概率（fp32）、QK-Norm 输出（out_dtype fp32）、MultiModalityRMSNorm 内部统计、Pre/PostAdapter 线性（fp32 权重）、VAE I/O 与最终 clamp。官方未提供 fp8/int8 权重；确定性模式下 MoE scatter 与注意力位精确（`MAGI2_DETERMINISTIC=1`）<sup><a href="#ref3">[3]</a></sup>。</p>
+
+<h3 id="sec4-4">4.4 显存优化</h3>
+<table>
+<thead>
+<tr><th>场景</th><th>内容</th><th>估算</th></tr>
+</thead>
+<tbody>
+<tr><td>preview 权重 bf16</td><td>114B×2B</td><td>228GB 总；专家 108.7B 经 EP-8 分片 → 每卡 ~30GB 驻留</td></tr>
+<tr><td>refiner 权重 bf16</td><td>~7B×2B</td><td>14GB/卡（复本，无 EP）</td></tr>
+<tr><td>文本编码器</td><td>27B×2B</td><td>54GB，CPU 常驻、rank0 用时换入（OffloadMode.CPU）</td></tr>
+<tr><td>preview 激活峰值</td><td>[116188,12288]×2B 等数个中间张量</td><td>~2.9GB/张量；FA 无 S² 分数矩阵</td></tr>
+<tr><td>refiner 激活</td><td>[1029160,4096]×2B</td><td>~8.4GB/张量 → 必须 roundtrip + 窗口注意力</td></tr>
+<tr><td>Turbo VAE 解码</td><td>滑窗 + 单 rank + 块 CPU 卸载</td><td>避免 1088×1920 全激活常驻</td></tr>
+</tbody>
+</table>
+<p>关键设计：preview 与 refiner 默认 <code>ROUNDTRIP</code>（CPU 备份指针交换，O(1) 而非拷贝），因为 1080p 下两个模型任一都无法与对方激活共存于 80GB<sup><a href="#ref3">[3]</a></sup>；offload 模式由 4 个环境变量控制（text_enc/preview/refiner/vae）。</p>
+
+<h3 id="sec4-5">4.5 FA 稀疏与长序列</h3>
+<p>官方使用 FA3 varlen（cu_seqlens 切分打包序列）+ attention sink（1 token，"sh" 布局，FA3 内核内校正）；refiner 用 MagiAttention 的 range-based <code>flex_flash_attn</code>（q_ranges/k_ranges 表达窗口稀疏，支持 auto_range_merge / sparse_load）。diffusion 单次前向无 KV 缓存；上下文并行（Ulysses）把每 rank 注意力降到 O((S/8)²)。</p>
+
+<h3 id="sec4-6">4.6 少步蒸馏</h3>
+<p>官方明确：preview 与 refiner 均<b>未做步蒸馏</b>——base 版 100 preview + 5 refiner 步，蒸馏版（far fewer steps）官方标注"Coming soon"<sup><a href="#ref3">[3]</a></sup>。同家族 MagiHuman 采用蒸馏 + 潜空间超分 + Turbo VAE 达到 5s 256p / 2s / 单 H100<sup><a href="#ref2">[2]</a></sup>，可作为 MAGI-2 后续蒸馏路径的参考（非 MAGI-2 自身数据）。</p>
+
+<h3 id="sec4-7">4.7 融合算子</h3>
+<table>
+<thead>
+<tr><th>算子</th><th>类型</th><th>输入 shape → 输出</th><th>瓶颈</th></tr>
+</thead>
+<tbody>
+<tr><td>MultiModalityRMSNorm（pre_norm 等）</td><td>向量</td><td>[S,3072] → 同</td><td>带宽</td></tr>
+<tr><td>linear_g + sigmoid（gating）</td><td>GEMM + 向量</td><td>[S,3072] → [S,24]</td><td>带宽（小 GEMM）</td></tr>
+<tr><td>linear_qkv（融合）</td><td>GEMM</td><td>[S,3072] → [S,9216]</td><td>算力</td></tr>
+<tr><td>QK-Norm（逐头 RMSNorm）</td><td>向量</td><td>[S,24,128] → 同</td><td>带宽</td></tr>
+<tr><td>RoPE_3D</td><td>向量</td><td>[S,24,128] → 同</td><td>带宽</td></tr>
+<tr><td>FlashAttention3 varlen + sink</td><td>已融合</td><td>q,k,v → out</td><td>算力/带宽</td></tr>
+<tr><td>linear_proj</td><td>GEMM</td><td>[S,3072] → 同</td><td>算力</td></tr>
+<tr><td>mHC 收缩 / hyper-connect</td><td>向量（瘦 GEMM + 迭代）</td><td>[S,12288] ↔ [S,3072]</td><td>带宽</td></tr>
+<tr><td>split_linear / merge_linear</td><td>GEMM</td><td>[S,3072] → 同</td><td>算力</td></tr>
+<tr><td>专家 W_gate/W_up + SwiGLU7</td><td>GEMM+epilogue</td><td>[S,256] → [S,1280]</td><td>算力</td></tr>
+<tr><td>专家 W_down</td><td>GEMM</td><td>[S,1280] → [S,256]</td><td>算力</td></tr>
+</tbody>
+</table>
+<p>融合建议：①QKV 已单 GEMM，且 gating 可与 QKV 同 epilogue 或并入；②专家 W_gate/W_up 已与 SwiGLU7 融合（flash_mh_moe 分组专家内核），并已把「路由→top-k→重排→grouped FFN→加权合并」全链路融合<sup><a href="#ref1">[1]</a></sup>；③QK-Norm + RoPE 可并入 FA3 prologue；④mHC 的 norm→phi GEMM→sigmoid/sinkhorn→收缩/混合是带宽链，可单内核折叠（仓库已用 Triton 单核实现 apply_hpre 与 hyper_connect）；⑤MMoE 每 token 只触发 72/3072 单元，稀疏性本身就是最大"融合"收益。</p>
+
+<h3 id="sec4-8">4.8 其他（宣传特性与系统设计）</h3>
+<ul>
+<li><b>架构-系统-数据三轴协同</b>：分层 Head Parallel（通信）、MagiMoE 运行时（内核）、MagiMuon（优化器）、数据生产管线（信号质量）在同一架构决策上对齐<sup><a href="#ref1">[1]</a></sup>。</li>
+<li><b>无音频编码器</b>：音频 token 纯噪声 + 文本条件经统一主干生成，省去音频条件编码栈<sup><a href="#ref1">[1]</a></sup>。</li>
+<li><b>attention gating 与 sinks</b>：逐头标量门控 + 1 个 sink token，为长序列注意力提供稳定性。</li>
+<li><b>逐 token 时间嵌入</b>：time_channel_dim=64 正弦嵌入注入每 token 前 64 通道，替代 AdaLN 式整序列时间条件。</li>
+<li><b>EP 权重按 shard 直读</b>：装载时每 rank 只读自己 (head, expert) 切片的 safetensors 分片，避免整仓加载。</li>
+<li><b>确定性模式</b>：`MAGI2_DETERMINISTIC=1` 使 MoE scatter 与注意力位精确（速度换可复现）<sup><a href="#ref3">[3]</a></sup>。</li>
+<li><b>结构化长 prompt</b>：面向训练的解说格式（subjects/timeline/audio），提示词增强 LLM 是质量前置<sup><a href="#ref3">[3]</a></sup>。</li>
+<li><b>固定 10s 时长</b>：当前唯一支持的片段长度。</li>
+</ul>
+
+<h2 id="sec5">5. 性能与加速数据</h2>
+<p>官方在发布（2026-08-05）未公布逐条 wall-clock/峰值显存测量，以下为官方可验证的配置参数；社区 benchmark 尚未出现（不编造数字）。所有标注 [官方]/[参考]/[待补]。</p>
+
+<table>
+<thead>
+<tr><th>模型 × 卡</th><th>分辨率/帧数</th><th>步数</th><th>配置</th><th>总时间</th><th>峰值显存</th><th>来源</th></tr>
+</thead>
+<tbody>
+<tr><td>MAGI-2 Preview [官方]</td><td>512×896 / 250f（10s@25fps）</td><td>100（preview）</td><td>8×H100 80GB，cp=8, ep=8, FlowUniPC, CFG 5.0</td><td>未发布</td><td>~30GB 权重/卡 + 激活（EP 分片 + roundtrip）</td><td>[1][3]</td></tr>
+<tr><td>MAGI-2 Refiner [官方]</td><td>1088×1920 / 250f</td><td>5</td><td>窗口注意力，roundtrip offload</td><td>未发布</td><td>14GB 权重/卡 + ~8.4GB/激活张量</td><td>[3]</td></tr>
+<tr><td>daVinci-MagiHuman（家族参考）</td><td>256p / 5s</td><td>蒸馏少步</td><td>单 H100，蒸馏 + 潜空间超分 + Turbo VAE</td><td>~2s/片段</td><td>—</td><td>[2]</td></tr>
+</tbody>
+</table>
+
+<table>
+<thead>
+<tr><th>加速手段</th><th>前 → 后（时间 / 显存）</th><th>加速比</th><th>适用</th><th>来源</th></tr>
+</thead>
+<tbody>
+<tr><td>roundtrip 指针交换 offload [官方]</td><td>双模型无法共存 → 按阶段换入换出</td><td>使 1080p 可跑</td><td>大模型 8×80GB</td><td>[3]</td></tr>
+<tr><td>EP 按 shard 直读 [官方]</td><td>整仓加载 → 每卡只读自己专家切片</td><td>装载内存/时间大幅下降</td><td>114B MoE</td><td>代码</td></tr>
+<tr><td>窗口注意力（refiner）[官方]</td><td>稠密 514080×514080 → 每块 ~1.6e4 K</td><td>注意力计算 ~3%</td><td>1080p 长序列</td><td>代码</td></tr>
+<tr><td>Turbo VAE 蒸馏解码 [官方]</td><td>base VAE 解码 → 蒸馏滑窗解码</td><td>快（官方未量化）</td><td>1080p 解码</td><td>[3][18]</td></tr>
+<tr><td>步蒸馏 [官方, 待发布]</td><td>100+5 步 → far fewer</td><td>—（Coming soon）</td><td>全模型</td><td>[3]</td></tr>
+<tr><td>Ulysses CP-8 [官方]</td><td>单卡 S → 每卡 S/8</td><td>注意力 ~O((S/8)²)</td><td>长序列</td><td>代码</td></tr>
+</tbody>
+</table>
+<p>分析：预览 100 步 + 每步 5.8 万 token 的注意力主导，属计算受限；refiner 属显存受限（激活 8.4GB/张量），窗口注意力 + offload 是它能在 80GB 上运行的前提。消费级显卡无官方支持（需 8×Hopper）。</p>
+
+<h2 id="sec6">6. 参考文献</h2>
+<h3>官方资料</h3>
+<ol class="ref-list" start="1">
+<li id="ref1">Sand.ai. <em>MAGI-2 Preview: Scaling Video Generation Models Efficiently</em>（技术博客，一级来源）. <a href="https://sand.ai/blog/magi-2-preview">https://sand.ai/blog/magi-2-preview</a></li>
+<li id="ref2">SII-GAIR, Sand.ai (E. Chern et al.). <em>Speed by Simplicity: A Single-Stream Architecture for Fast Audio-Video Generative Foundation Model</em>（MagiHuman）. arXiv:2603.21986. <a href="https://arxiv.org/abs/2603.21986">https://arxiv.org/abs/2603.21986</a></li>
+<li id="ref3">Sand.ai. <em>MAGI-2 Preview</em> Hugging Face 模型卡. <a href="https://huggingface.co/sand-ai/MAGI-2-preview">https://huggingface.co/sand-ai/MAGI-2-preview</a></li>
+<li id="ref4">Sand.ai. <em>MAGI-2 Preview 推理代码</em>（本报告分析对象）. <a href="https://github.com/SandAI-org/MAGI-2-preview">https://github.com/SandAI-org/MAGI-2-preview</a></li>
+</ol>
+<h3>底层技术论文</h3>
+<ol class="ref-list" start="5">
+<li id="ref5">Sand.ai. <em>MAGI-1: Autoregressive Video Generation at Scale</em>. arXiv:2505.13211. <a href="https://arxiv.org/abs/2505.13211">https://arxiv.org/abs/2505.13211</a></li>
+<li id="ref6">C. Cui et al. <em>Multi-Head LatentMoE and Head Parallel: Communication-Efficient and Deterministic MoE Parallelism</em>. arXiv:2602.04870. <a href="https://arxiv.org/abs/2602.04870">https://arxiv.org/abs/2602.04870</a></li>
+<li id="ref7">Microsoft Research Asia. <em>Multi-Head Mixture-of-Experts</em>. arXiv:2404.15045. <a href="https://arxiv.org/abs/2404.15045">https://arxiv.org/abs/2404.15045</a></li>
+<li id="ref8">X. Wang et al. <em>Auxiliary-Loss-Free Load Balancing Strategy for Mixture-of-Experts</em>. arXiv:2408.15664. <a href="https://arxiv.org/abs/2408.15664">https://arxiv.org/abs/2408.15664</a></li>
+<li id="ref9">Kimi K3: Open Frontier Intelligence（Per-Head Muon）. arXiv:2607.24653. <a href="https://arxiv.org/abs/2607.24653">https://arxiv.org/abs/2607.24653</a></li>
+<li id="ref10">L. Chen et al. <em>Scaling Laws for Diffusion Transformers</em>. arXiv:2410.08184. <a href="https://arxiv.org/abs/2410.08184">https://arxiv.org/abs/2410.08184</a></li>
+<li id="ref11">Gao et al. <em>Towards Precise Scaling Laws for Video Diffusion Transformers</em>. arXiv:2411.17470. <a href="https://arxiv.org/abs/2411.17470">https://arxiv.org/abs/2411.17470</a></li>
+<li id="ref16">J. Su et al. <em>RoFormer: Enhanced Transformer with Rotary Position Embedding</em>. arXiv:2104.09864. <a href="https://arxiv.org/abs/2104.09864">https://arxiv.org/abs/2104.09864</a></li>
+</ol>
+<h3>开源组件与文档</h3>
+<ol class="ref-list" start="13">
+<li id="ref12">Wan-AI. <em>Wan2.2-TI2V-5B</em>（视频 VAE 来源）. <a href="https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B">https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B</a></li>
+<li id="ref13">Qwen Team. <em>Qwen3.5-27B</em>. <a href="https://huggingface.co/Qwen/Qwen3.5-27B">https://huggingface.co/Qwen/Qwen3.5-27B</a></li>
+<li id="ref14">Stability AI. <em>Stable Audio Open 1.0</em>. <a href="https://huggingface.co/stabilityai/stable-audio-open-1.0">https://huggingface.co/stabilityai/stable-audio-open-1.0</a></li>
+<li id="ref15">Sand.ai. <em>MagiAttention / MagiCompiler</em>. <a href="https://github.com/SandAI-org/MagiAttention">https://github.com/SandAI-org/MagiAttention</a> · <a href="https://github.com/SandAI-org/MagiCompiler">https://github.com/SandAI-org/MagiCompiler</a></li>
+<li id="ref18">Wan 系 Turbo VAE 蒸馏解码器（TurboV3-Wan22-TinyShallow，本仓库 turbo_vae 权重）. <a href="https://huggingface.co/sand-ai/MAGI-2-preview/tree/main/turbo_vae">https://huggingface.co/sand-ai/MAGI-2-preview/tree/main/turbo_vae</a></li>
+</ol>
+
+</body>
+</html>
