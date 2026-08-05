@@ -1,0 +1,55 @@
+name: Deploy Architecture Reports to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Build index.html
+        run: |
+          python - <<'EOF'
+          import html, os
+          reports = sorted([f for f in os.listdir('reports') if f.endswith('.html')])
+          items = ''.join(f'<li><a href="reports/{html.escape(f)}">{html.escape(f)}</a></li>' for f in reports)
+          page = f'''<!DOCTYPE html>
+          <html lang="zh-CN"><head><meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <title>InfraInsight · 架构分析报告</title>
+          <style>
+            body {{ font-family: "Segoe UI","Microsoft YaHei",system-ui,sans-serif; max-width: 820px; margin: 48px auto; padding: 0 24px; color: #1f2430; line-height: 1.7; }}
+            h1 {{ border-bottom: 3px solid #1668dc; padding-bottom: 12px; }}
+            li {{ margin: 8px 0; }}
+            a {{ color: #1668dc; text-decoration: none; }}
+            a:hover {{ text-decoration: underline; }}
+          </style></head><body>
+          <h1>InfraInsight · 模型架构分析报告</h1>
+          <ol>{items}</ol>
+          </body></html>'''
+          with open('index.html', 'w', encoding='utf-8') as fp:
+              fp.write(page)
+          EOF
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

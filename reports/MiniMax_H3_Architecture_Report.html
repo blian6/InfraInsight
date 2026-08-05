@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MiniMax H3 架构分析报告 — 33B 稠密单流音视频联合 DiT · dim 5376 / 56头×128 / 50层 · VideoVAE f16t4d24 · AudioVAE 32kHz→40Hz · Qwen3-VL-32B 前50层 · 24fps + 32kHz 立体声 · CFG蒸馏</title>
+<style>
+  body { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; margin: 0 auto; max-width: 1080px; padding: 24px; color: #1f2328; line-height: 1.6; }
+  h1 { font-size: 26px; border-bottom: 2px solid #d93025; padding-bottom: 8px; }
+  h2 { font-size: 20px; margin-top: 40px; border-left: 4px solid #1668dc; padding-left: 10px; }
+  h3 { font-size: 16px; margin-top: 28px; color: #0b2b52; }
+  .subtitle { color: #5f6368; font-size: 13px; margin-top: -6px; margin-bottom: 20px; }
+  .toc { background: #f8f9fa; border: 1px solid #dadce0; border-radius: 6px; padding: 14px 20px; font-size: 14px; }
+  .toc a { color: #1668dc; text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
+  table { border-collapse: collapse; margin: 12px 0; font-size: 13px; width: 100%; }
+  th, td { border: 1px solid #dadce0; padding: 6px 9px; text-align: left; vertical-align: top; }
+  th { background: #f1f3f4; }
+  .mermaid { margin: 18px 0; overflow-x: auto; }
+  .diag-cap { font-size: 12px; color: #5f6368; margin: -10px 0 18px 0; }
+  .note { background: #fef7e0; border-left: 4px solid #f9ab00; padding: 8px 12px; font-size: 13px; margin: 14px 0; }
+  code { background: #f1f3f4; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+  sup a { color: #1668dc; text-decoration: none; font-size: 11px; }
+  .ref { font-size: 13px; }
+  .ref li { margin: 4px 0; }
+  a { color: #1668dc; }
+</style>
+</head>
+<body>
+
+<h1>MiniMax H3 架构分析报告</h1>
+<p class="subtitle">音视频联合生成基座（H3-Base）：33B 稠密单流 Transformer · dim 5376 / 56 头 ×128 / 50 层 + 2 层 TokenRefiner · VideoVAE f16t4d24（空间 16× + patch 1×2×2 → 有效 32×，时间 4×/17n+5 对齐）· AudioVAE 32 kHz→40 Hz × 32 维/声道 · Qwen3-VL-32B 前 50 层文本编码（[seq,5120]）· 24 FPS + 32 kHz 立体声 · CFG 蒸馏（单前向/步）· 核心变化：音视频联合单流 DiT / 模态专属 AdaLN（≈13B 可缓存）/ 三维 MM-RoPE / 多任务打包序列（T2VA · FL2VA · Ref2VA）</p>
+
+<div class="toc">
+<b>目录</b>
+<ul>
+  <li><a href="#sec0">0. 模型介绍</a></li>
+  <li><a href="#sec1">1. 整体架构</a></li>
+  <li><a href="#sec2">2. 关键模块</a>
+    <ul>
+      <li><a href="#sec2-1">2.1 核心解码层（MiniMaxH3DiTBlock ×50）</a></li>
+      <li><a href="#sec2-2">2.2 注意力内部（MiniMaxH3Attention）</a></li>
+      <li><a href="#sec2-3">2.3 注意力掩码（打包序列）</a></li>
+      <li><a href="#sec2-4">2.4 位置编码（MM-RoPE 三维多模态 RoPE）</a></li>
+      <li><a href="#sec2-5">2.5 输入/输出层与打包序列布局（patchify · TokenRefiner · final_layer）</a></li>
+      <li><a href="#sec2-6">2.6 文本/视觉编码器（Qwen3-VL-32B 前 50 层）</a></li>
+      <li><a href="#sec2-7">2.7 视频 VAE（H3-VisualVAE f16t4d24）</a></li>
+      <li><a href="#sec2-8">2.8 音频 VAE（H3-AudioVAE）</a></li>
+    </ul>
+  </li>
+  <li><a href="#sec3">3. 推理优化</a>
+    <ul>
+      <li><a href="#sec3-1">3.1 计算量与计算强度</a></li>
+      <li><a href="#sec3-2">3.2 多卡并行</a></li>
+      <li><a href="#sec3-3">3.3 低精量化</a></li>
+      <li><a href="#sec3-4">3.4 显存优化</a></li>
+      <li><a href="#sec3-5">3.5 FA 稀疏</a></li>
+      <li><a href="#sec3-6">3.6 少步蒸馏</a></li>
+      <li><a href="#sec3-7">3.7 融合算子</a></li>
+      <li><a href="#sec3-8">3.8 其他</a></li>
+    </ul>
+  </li>
+  <li><a href="#sec4">4. 性能与加速数据</a></li>
+  <li><a href="#sec5">5. 参考文献</a></li>
+</ul>
+</div>
+
+<h2 id="sec0">0. 模型介绍</h2>
+<p>MiniMax H3 是 MiniMax 开源的统一多模态生成系统 H3-Base 的音视频联合生成基座：输入文本、图像、视频或音频参考，端到端生成带原生立体声的视频（默认 768p 短边、24 FPS、32 kHz 立体声，最长 15 秒）。<sup><a href="#r1">[1]</a></sup> 它采用 33B 稠密单流 Transformer 同时预测视频与音频潜变量：视频由因果 VideoVAE（空间 16×、时间 4×、24 通道，patch 1×2×2）编码，音频由 AudioVAE（32 kHz→40 Hz 潜率、每声道 32 维）编码，文本由 Qwen3-VL-32B 前 50 层编码，三者打包成统一多模态序列后经 50 层 DiT 联合去噪，再分别解码为视频与立体声音频。<sup><a href="#r1">[1]</a><a href="#r2">[2]</a></sup> 相对前代，核心变化是：音视频联合单流生成、模态专属 AdaLN（约 13B 参数可预计算缓存）、三维 MM-RoPE 位置编码、CFG 蒸馏（每步单前向）、以及多任务打包序列（T2VA / FL2VA / Ref2VA）。<sup><a href="#r1">[1]</a></sup></p>
+
+<h3>输入规格与序列长度（主示例：T2VA，1344×768，8.7s，50 步）</h3>
+<table>
+  <tr><th>输入</th><th>shape（name: [dims] (values)）</th><th>序列长度 / 说明</th></tr>
+  <tr><td>文本 tokens</td><td><code>input_ids: [L] (256)</code></td><td>L = 256（本报告假设值，随提示词变化）</td></tr>
+  <tr><td>文本隐状态</td><td><code>hidden: [L,C] (256,5120)</code> bf16</td><td>Qwen3-VL 第 50 层输出，非归一化</td></tr>
+  <tr><td>视频潜噪声</td><td><code>z: [C,F',H',W'] (1,24,62,48,84)</code> fp32</td><td>F' = 62（17n+5 对齐），H'/W' = H/16, W/16</td></tr>
+  <tr><td>视频 token 行</td><td><code>video_rows: [R,96] (62496,96)</code> fp32</td><td>R = 62 × 24 × 42 = 62496（patch 1×2×2）</td></tr>
+  <tr><td>音频潜噪声</td><td><code>audio_rows: [R,32] (696,32)</code> fp32</td><td>2 声道 × 348 步（40 Hz × 8.7s）</td></tr>
+  <tr><td>打包序列</td><td><code>x: [B,S,C] (1,63488,5376)</code> bf16</td><td>used = 63448 → seq_len 对齐 64</td></tr>
+</table>
+
+<h2 id="sec1">1. 整体架构</h2>
+<p>H3-Base 由四部分组成：<b>Qwen3-VL-32B 前 50 层文本/视觉编码器</b>（输出第 50 层隐状态）、<b>H3-VisualVAE</b>（f16t4d24，视频潜变量）、<b>H3-AudioVAE</b>（32 kHz→40 Hz，立体声潜变量）、以及 <b>H3-Omni-Transformer</b>（33B 稠密单流 DiT）。各模态经编码后按固定布局打包为统一序列，使用三维 <b>MM-RoPE</b> 注入时空位置，再由 50 层 DiT 块联合去噪；视频/音频输出头分别预测两个模态的潜变量，最后经 VAE 解码。<sup><a href="#r1">[1]</a><a href="#r2">[2]</a></sup></p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    TXT["Qwen3VL_Encoder"]
+    VV["VideoVAE_Encode"]
+    AV["AudioVAE_Encode"]
+    CP["condition_proj"]
+    TR["token_refiner"]
+    PACK["pack_sequence"]
+    X["x"]
+    DIT["MiniMaxH3DiTModel<br/>×50"]
+    FINAL["final_layer"]
+    VL["video_logits"]
+    AL["audio_logits"]
+    UNP["unpatchify"]
+    UNPK["unpack_audio"]
+    VDEC["VideoVAE_Decode"]
+    ADEC["AudioVAE_Decode"]
+    VID["video"]
+    AUD["audio"]
+    NOISE["noise_randn"]
+    ROT["MMRoPE"]
+    TEMB["time_embedder"]
+
+    TXT -->|"hidden: [L,C] (256,5120)"| CP
+    CP -->|"text: [L,C] (256,5376)"| TR
+    TR -->|"refined: [L,C] (256,5376)"| PACK
+    VV -->|"video_rows: [R,96] (62496,96)"| PACK
+    AV -->|"audio_rows: [R,32] (696,32)"| PACK
+    NOISE -.->|"z: [C,F',H',W'] (1,24,62,48,84)"| PACK
+    PACK -->|"x: [B,S,C] (1,63488,5376)"| X
+    X --> DIT
+    ROT -.->|"freqs: [S,96] (63488,96)"| DIT
+    TEMB -.->|"t_emb: [M,2688] (2,2688)"| DIT
+    DIT -->|"hidden: [B,S,C] (1,63488,5376)"| FINAL
+    FINAL -->|"video_logits: [R,96] (62496,96)"| VL
+    FINAL -->|"audio_logits: [R,32] (696,32)"| AL
+    VL -->|"logits: [R,96] (62496,96)"| UNP
+    UNP -->|"latent: [C,F',H',W'] (1,24,62,48,84)"| VDEC
+    VDEC -->|"video: [C,F,H,W] (3,209,768,1344)"| VID
+    AL -->|"logits: [R,32] (696,32)"| UNPK
+    UNPK -->|"latent: [C,D,T] (2,32,348)"| ADEC
+    ADEC -->|"waveform: [B,2,N] (1,2,278400)"| AUD
+
+    class DIT core;
+    class TXT,VV,AV,VDEC,ADEC,FINAL key;
+    class CP,TR,PACK,X,VL,AL,UNP,UNPK,VID,AUD,NOISE,ROT,TEMB aux;
+</div>
+<div class="diag-cap">图 1：MiniMax H3 整体数据流（shape 标注；dtype 见规格表）。红色 = DiT 计算核心（在 §2 展开），蓝色 = 有专节的编码器/VAE，灰色 = 结构/条件节点。</div>
+
+<table>
+  <tr><th colspan="3">图 1 规格表 — 算子变量</th></tr>
+  <tr><td>Qwen3-VL_Encoder</td><td>(retained layers) 50, (hidden) 5120, (heads) 64/8 GQA, (head_dim) 80</td><td>输出第 50 层非归一化隐状态 [seq,5120] bf16</td></tr>
+  <tr><td>VideoVAE</td><td>(压缩) 空间 16× / 时间 4×, (channels) 24, (patch) (1,2,2)</td><td>f16t4d24；权重 fp32；decode 走 fp16 autocast</td></tr>
+  <tr><td>AudioVAE</td><td>(潜率) 40 Hz, (latent_dim) 32/声道, (声道) 2</td><td>32 kHz→40 Hz；左右声道共享编解码器</td></tr>
+  <tr><td>pack_sequence</td><td>(align) 64, (布局) [text L · cond C · audio 2t · video V · pad P]</td><td>见 §2.5 / §2.3 掩码</td></tr>
+  <tr><td>MiniMaxH3DiTModel ×50</td><td>(hidden) 5376, (heads) 56, (head_dim) 128, (ffn) 14336, (layers) 50</td><td>33B 稠密单流；AdaLN 3 模态 × 6 分支</td></tr>
+  <tr><td>final_layer</td><td>(video_out) 5376→96, (audio_out) 5376→32</td><td>fp32 权重；单模态 2 分支 AdaLN</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x / 各层激活</td><td>[1,63488,5376]</td><td>bf16（主计算）</td></tr>
+  <tr><td>z / video_rows / audio_rows</td><td>[1,24,62,48,84] / [62496,96] / [696,32]</td><td>fp32（潜空间 + 条件噪声路径）</td></tr>
+  <tr><td>t_emb（时间嵌入）</td><td>[2,2688]</td><td>fp32（关键路径）</td></tr>
+  <tr><td>freqs / img_position_ids</td><td>[63488,96] / [1,63488,3]</td><td>fp32 / fp64</td></tr>
+  <tr><td>video_logits / audio_logits</td><td>[62496,96] / [696,32]</td><td>fp32（输出头保留全精度）</td></tr>
+  <tr><td>video / audio 输出</td><td>[1,3,209,768,1344] / [1,2,278400]</td><td>fp32</td></tr>
+</table>
+
+<h3>1.1 统一命名规格</h3>
+<p>全报告图表统一使用以下符号与 <code>name: [dims] (values)</code> 边标注（边不含 dtype，dtype 一律在规格表）：
+<code>B</code>=batch，<code>S</code>=打包序列长度（对齐 64），<code>L</code>=文本长度，<code>C</code>=隐藏维（5376）/通道，<code>N</code>=头数，<code>D</code>=头维，<code>R</code>=视频 token 行数，
+<code>F,F'</code>=像素/潜帧数，<code>H,W / H',W'</code>=像素/潜空间高宽，<code>M</code>=unique timesteps，<code>t</code>=音频潜步数。</p>
+
+<h3>1.2 全局规格表（两套检查点分区）</h3>
+<table>
+  <tr><th>维度</th><th>H3-Base FL2VA</th><th>H3-Base Ref2VA</th></tr>
+  <tr><td>任务</td><td>t2va（文本→视频+音频）、fl2va（首帧→视频+音频）</td><td>ref2va（图像/音频/一个或多个视频参考→视频+音频）</td></tr>
+  <tr><td>生成范式</td><td colspan="2">单流 rectified-flow 扩散，CFG 蒸馏（每步 1 次前向，无负分支）</td></tr>
+  <tr><td>主干</td><td colspan="2">MiniMaxH3DiTModel：33B 稠密，hidden 5376 / 56 头 ×128 / ffn 14336 / 50 层 + TokenRefiner 2 层</td></tr>
+  <tr><td>文本编码器</td><td colspan="2">Qwen3-VL-32B 前 50 层 → [L,5120] bf16（含视觉 tower 约 1.2GB 复制）</td></tr>
+  <tr><td>视频 VAE</td><td colspan="2">f16t4d24（空间 16×、时间 4×、24 通道），patch (1,2,2) → 有效空间 32×；ViT 解码器</td></tr>
+  <tr><td>音频 VAE</td><td colspan="2">32 kHz→40 Hz 潜率，latent_dim 32/声道，立体声；VA-VAE 潜空间优化</td></tr>
+  <tr><td>输出</td><td colspan="2">24 FPS + 32 kHz 立体声（MP4/H.264）</td></tr>
+  <tr><td>采样</td><td colspan="2">50 步（推荐），Euler-eta0，视频 flow_shift 12 / 音频 flow_shift 3</td></tr>
+  <tr><td>默认尺寸</td><td>1344×768（fl2va 保持首帧宽高比，短边 768）</td><td>1344×768；参考图像短边重采样到 2048</td></tr>
+  <tr><td>条件上限</td><td>0–2 张关键帧（首帧/末帧/双帧）</td><td>≤9 图像、≤3 视频、≤3 音频、总文件 ≤12</td></tr>
+  <tr><td>DiT 参数量</td><td colspan="2">≈33B（其中 AdaLN 分支 ≈13B，官方称推理可预计算缓存省去加载）</td></tr>
+</table>
+
+<h3>1.3 shape 核算表（主示例：T2VA，1344×768，8.7s，L=256）</h3>
+<table>
+  <tr><th>阶段</th><th>shape</th><th>核算</th></tr>
+  <tr><td>帧对齐</td><td>F = 209</td><td>round(8.7×24)=209，17n+5 对齐（17×12+5）</td></tr>
+  <tr><td>视频潜帧数</td><td>F' = 62</td><td>((209−5)//17)×5+2 = 12×5+2</td></tr>
+  <tr><td>视频潜空间</td><td>H'=48, W'=84</td><td>768/16=48, 1344/16=84</td></tr>
+  <tr><td>视频潜噪声</td><td>[1,24,62,48,84] fp32</td><td>latents_dim=24</td></tr>
+  <tr><td>视频 token 行</td><td>[62496, 96]</td><td>62 × (48/2) × (84/2) = 62×24×42；行宽 24×1×2×2=96</td></tr>
+  <tr><td>音频潜步</td><td>t = 348</td><td>round(8.7×40)=348（40 Hz 潜率）</td></tr>
+  <tr><td>音频 token 行</td><td>[696, 32]</td><td>348×2 声道，行宽 latent_dim=32</td></tr>
+  <tr><td>文本隐状态</td><td>[256, 5120] bf16</td><td>假设 L=256（随提示词变化）</td></tr>
+  <tr><td>打包序列 used</td><td>63,448</td><td>256 + 0(cond) + 696 + 62496</td></tr>
+  <tr><td>打包序列 seq_len</td><td>S = 63,488</td><td>ceil(63448/64)×64，pad=40</td></tr>
+  <tr><td>MM-RoPE freqs</td><td>[63488, 96] fp32</td><td>旋转 96/128 维（0.75）</td></tr>
+  <tr><td>注意力 q/k/v</td><td>[63488, 56, 128] bf16</td><td>MHA，inner=7168</td></tr>
+  <tr><td>视频 logits</td><td>[62496, 96] fp32</td><td>final_layer.video_out</td></tr>
+  <tr><td>音频 logits</td><td>[696, 32] fp32</td><td>final_layer.audio_out</td></tr>
+  <tr><td>unpatchify / unpack</td><td>[1,24,62,48,84] / [2,32,348]</td><td>目标行（update_mask 过滤条件行）</td></tr>
+  <tr><td>解码输出</td><td>[1,3,209,768,1344] / [1,2,278400]</td><td>24fps×8.7s / 32kHz×8.7s 立体声</td></tr>
+</table>
+<p>fl2va 在该示例上多出首帧关键帧条件行 1008（首帧 patchified 后 24×42），used=64456 → seq_len=64512；ref2va 额外叠加参考块行（图像/音频/视频参考），打包序列随参考数量显著变长。</p>
+
+<h2 id="sec2">2. 关键模块</h2>
+
+<h3 id="sec2-1">2.1 核心解码层（MiniMaxH3DiTBlock ×50）</h3>
+<p>主干为 50 层前归一化（pre-norm）DiT 块。与常规 AdaLN DiT 的最大区别是<b>模态专属 AdaLN</b>：每块的 AdaLN 投影一次性输出 <b>3 个模态 × 6 个 H 维向量</b>（shift/scale/gate 分别作用于注意力与 MLP 两条支路），按每个 token 的模态标签（video=0 / text=1 / audio=2）经 <code>combined_indices = inverse_indices×3 + token_tags.clamp(0)</code> 索引调制；注意力与 FFN 均无模态结构。<sup><a href="#r1">[1]</a><a href="#r2">[2]</a></sup></p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    EMB["patch_proj"]
+    X0["x"]
+    N1["RMSNorm"]
+    MOD1["scale_shift"]
+    ATT["MiniMaxH3Attention"]
+    G1["gated_residual"]
+    N2["RMSNorm"]
+    MOD2["scale_shift"]
+    MLP["MiniMaxH3MLP"]
+    G2["gated_residual"]
+    REP["repeated ×50"]
+    FINAL["final_layer"]
+    VOUT["video_logits"]
+    AOUT["audio_logits"]
+    ADALN["AdaLN_proj"]
+    ROT["MMRoPE"]
+    TEMB["t_emb"]
+
+    EMB -->|"x: [B,S,C] (1,63488,5376)"| X0
+    X0 --> N1 --> MOD1 --> ATT --> G1 --> N2 --> MOD2 --> MLP --> G2
+    G2 -->|"hidden: [B,S,C] (1,63488,5376)"| REP --> FINAL
+    FINAL --> VOUT
+    FINAL --> AOUT
+    ADALN -.->|"shift/scale/gate ×3mod"| MOD1
+    ADALN -.->|"shift/scale/gate ×3mod"| MOD2
+    TEMB -.->|"t_emb: [M,2688] (2,2688)"| ADALN
+    ROT -.->|"freqs: [S,96] (63488,96)"| ATT
+
+    class ATT,MLP core;
+    class ADALN,ROT,TEMB aux;
+    class N1,MOD1,G1,N2,MOD2,G2 aux;
+    class EMB,X0,REP aux;
+    class FINAL key;
+    class VOUT,AOUT aux;
+</div>
+<div class="diag-cap">图 2：MiniMaxH3DiTModel 容器 + 单层分解（含 ×50 标注；扩展一层到 Attention/MLP 粒度）。AdaLN 为旁路单节点，表达式见规格表。</div>
+
+<table>
+  <tr><th colspan="3">图 2 规格表 — 算子变量</th></tr>
+  <tr><td>patch_proj</td><td>(video) 96→5376, (audio) 32→5376, (text condition_proj) 5120→5376</td><td>fp32 权重；嵌入后 index_add 组装 packed 序列</td></tr>
+  <tr><td>MiniMaxH3DiTBlock ×50</td><td>(norm_eps) 1e-5, (in→out) 5376→5376</td><td>pre-norm 结构；无模态结构</td></tr>
+  <tr><td>AdaLN_proj</td><td>(t_dim) 2688 → (out) 18×5376, (modality) 3, (expand) 6, 0 初始化</td><td>SiLU → Linear → view(M×3, 6H) → chunk(6)</td></tr>
+  <tr><td>AdaLN 表达式</td><td colspan="2">idx = inverse_indices×3 + token_tags.clamp(0)<br/>h=norm1(x); h=h·(1+scale_msa[idx])+shift_msa[idx]; x=x+gate_msa[idx]·attn(h)<br/>h=norm2(x); h=h·(1+scale_mlp[idx])+shift_mlp[idx]; x=x+gate_mlp[idx]·mlp(h)</td></tr>
+  <tr><td>MiniMaxH3MLP</td><td>(ffn) 14336, (act) SiLU(gate)·up</td><td>fc1 合并 [gate,up] 5376→28672，fc2 14336→5376</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x / 块内激活</td><td>[1,63488,5376]</td><td>bf16（主计算）</td></tr>
+  <tr><td>t_emb / adaln 输出</td><td>[2,2688] / [2×3, 6×5376]</td><td>fp32 / bf16（调制索引 fp32 累加后转 bf16）</td></tr>
+  <tr><td>patch_proj / time_embedder / final_layer 权重</td><td>—</td><td>fp32（关键路径）</td></tr>
+</table>
+
+<h3 id="sec2-2">2.2 注意力内部（MiniMaxH3Attention）</h3>
+<p>56 头 MHA（KV 头 = 查询头），head_dim 128。QKV 投影按<b>分组检查点布局</b>加载：权重按「每头 [q,k,v]」存储，加载时重排为 [q_all, k_all, v_all]。q/k 先做 per-head RMSNorm（QK-Norm），再施加三维 MM-RoPE（旋转 96/128 维），最后走打包 varlen 非因果 FlashAttention。<sup><a href="#r2">[2]</a></sup></p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    H["h"]
+    QKV["QKV_proj"]
+    Q["q"]
+    K["k"]
+    V["v"]
+    QN["q_norm"]
+    KN["k_norm"]
+    QR["RoPE_3D"]
+    KR["RoPE_3D"]
+    FA["flash_attn_varlen"]
+    O["out_proj"]
+    OUT["out"]
+    ROT["MMRoPE"]
+    CU["cu_seqlens"]
+
+    H --> QKV
+    QKV --> Q --> QN --> QR --> FA
+    QKV --> K --> KN --> KR --> FA
+    QKV --> V --> FA
+    FA -->|"attn: [S,N,D] (63488,56,128)"| O -->|"out: [S,C] (63488,5376)"| OUT
+    ROT -.->|"freqs: [S,96] (63488,96)"| QR
+    ROT -.->|"freqs: [S,96] (63488,96)"| KR
+    CU -.->|"cu_seqlens: [3] (0,63448,63488)"| FA
+
+    class QKV,FA,O core;
+    class QN,KN,QR,KR,ROT,CU aux;
+    class H,Q,K,V,OUT aux;
+</div>
+<div class="diag-cap">图 3：MiniMaxH3Attention 内部数据流（q/k/v 均 bf16；掩码语义见 2.3）。</div>
+
+<table>
+  <tr><th colspan="3">图 3 规格表 — 算子变量</th></tr>
+  <tr><td>QKV_proj</td><td>(in) 5376 → (out) 3×7168, (bias) 无, MHA</td><td>检查点按 [N=56, q+k+v=3×128] 分组，加载时重排为 q/k/v 全量</td></tr>
+  <tr><td>q_norm / k_norm</td><td>RMSNorm(128), (eps) 1e-5</td><td>per-head 归一化（QK-Norm）</td></tr>
+  <tr><td>MM-RoPE</td><td>(rot_dim) 96/128 = 75%, (base θ) 10000, (freq) 16/轴</td><td>仅 q/k；详见 §2.4 深挖</td></tr>
+  <tr><td>flash_attn_varlen</td><td>(causal) False, (softmax_scale) D^-0.5 = 0.0884</td><td>varlen 打包，双文档（used + pad 隔离）</td></tr>
+  <tr><td>out_proj</td><td>(in) 7168 → (out) 5376, (input_is_parallel) True</td><td>Ulysses 下 all-to-all 还原行分片后执行</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>q / k / v</td><td>[63488,56,128]</td><td>bf16</td></tr>
+  <tr><td>freqs / cu_seqlens</td><td>[63488,96] / [3]</td><td>fp32 / int32</td></tr>
+</table>
+
+<h3 id="sec2-3">2.3 注意力掩码（打包序列）</h3>
+<p>H3 是「打包序列单次前向」模型，注意力掩码是变数最多的部分：打包序列使用 <code>cu_seqlens = [0, used, seq_len]</code> 双文档 varlen 语义——文档 0 是真实行（内部非因果全注意），文档 1 是 64 对齐 pad（隔离，<code>attn_mask = rows &lt; used</code> 截断）。token 级模态标签驱动 AdaLN 索引，update_mask 决定输出头保留哪些行（条件行置零）。<sup><a href="#r2">[2]</a></sup></p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    PACK["packed_rows"]
+    CU["cu_seqlens"]
+    FA["flash_attn_varlen"]
+    TAGS["token_tags"]
+    AD["AdaLN_index"]
+    UPD["update_mask"]
+    OUT["video_logits"]
+    REF["cond_rows"]
+    TGT["target_rows"]
+
+    PACK --> CU
+    CU -->|"cu_seqlens: [3] (0,63448,63488)"| FA
+    PACK --> TAGS
+    TAGS -->|"tags: [S] (-1,0,1,2)"| AD
+    PACK --> UPD
+    UPD -->|"update_mask: [R] (cond,target)"| OUT
+    REF -.->|"img_audio_cond_anchor"| PACK
+    TGT -.->|"target_rows"| PACK
+
+    class FA core;
+    class CU,TAGS,AD,UPD,REF,TGT,OUT,PACK aux;
+</div>
+<div class="diag-cap">图 4：注意力掩码 / 打包语义（掩码构造 + 文档隔离 + update_mask）。</div>
+
+<table>
+  <tr><th colspan="3">图 4 规格表 — 掩码变体</th></tr>
+  <tr><th>变体</th><th>布局 [text | cond | audio | video | pad]</th><th>条件锚定</th></tr>
+  <tr><td>t2va</td><td>[L | — | 2·t | V | pad]（本文主例 256/0/696/62496）</td><td>无；update_mask 全 True</td></tr>
+  <tr><td>fl2va</td><td>[L | keyframe(首帧 1008 行) | 2·t | V | pad]</td><td>首帧条件行锚定在 imgvid_cond_timestep=0.999 噪声水平，跨步保持</td></tr>
+  <tr><td>ref2va</td><td>[L | ref_blocks(图像/音频/视频+音频) | 2·t | V | pad]</td><td>图像/视频参考锚定 0.999，音频参考锚定 1.0；audio_update_mask 区分目标与参考</td></tr>
+  <tr><th colspan="3">掩码与注意力语义</th></tr>
+  <tr><td>cu_seqlens</td><td colspan="2">[0, used, seq_len]：文档 0 = used 真实行（内部非因果全注意），文档 1 = pad（隔离）；attn_mask = rows &lt; used</td></tr>
+  <tr><td>token_tags</td><td colspan="2">-1 pad / 0 video / 1 text / 2 audio；fl2va 视觉跨度由上游覆盖 text 标签；combined_indices = inverse_indices×3 + token_tags.clamp(0)</td></tr>
+  <tr><td>update_mask</td><td colspan="2">条件行 False（输出置零），目标行 True；ref2va 音频另有 audio_update_mask</td></tr>
+  <tr><td>KV 截断联动</td><td colspan="2">无 KV cache（diffusion 每步整序列重算）；每步重新生成 unique_timesteps 与 inverse_indices</td></tr>
+</table>
+
+<h3 id="sec2-4">2.4 位置编码（MM-RoPE 三维多模态 RoPE）</h3>
+<p>官方模型卡专门说明了三维 <b>Multimodal Rotary Position Embedding（MM-RoPE）</b>，代码亦含独立 <code>MiniMaxH3Rope</code> 模块，因此按「被专门提及」标准做深挖。<sup><a href="#r1">[1]</a><a href="#r2">[2]</a></sup> 频率布局为「时间、高、宽三轴各 16 个频率，拼接两次」；旋转 96/128 维（rotary_percent 0.75）。位置网格由打包序列的 <code>img_position_ids [1,S,3]</code>（fp64）携带：文本行仅 t 轴递增；视频/条件 t 轴以 frame_rescale 5/3 × frame_per_token (1,4,4,4,4)（周期 5）累加；空间两轴按 sqrt_area 等距坐标 × INTERP 32；音频声道主序块锚定在 w 网格两端（左声道 w_grid[0]、右声道 w_grid[-1]）。<sup><a href="#r2">[2]</a></sup></p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    POS["img_position_ids"]
+    INV["inv_freq"]
+    PER["per_axis"]
+    HALF["half"]
+    FREQ["freqs"]
+    CS["CosSin"]
+    Q["q"]
+    K["k"]
+    ROT["rotate_half"]
+    APP["RoPE_3D"]
+    Q2["q_rot"]
+    K2["k_rot"]
+
+    POS -->|"pos: [1,S,3] (1,63488,3)"| PER
+    INV -->|"inv_freq: [F] (16)"| PER
+    PER -->|"per_axis: [S,3,16] (63488,3,16)"| HALF
+    HALF -->|"half: [S,48] (63488,48)"| FREQ
+    FREQ -->|"freqs: [S,96] (63488,96)"| CS
+    Q --> ROT
+    K --> ROT
+    ROT --> APP
+    CS -.->|"cos_sin: [S,96] (63488,96)"| APP
+    APP -->|"q: [S,N,D] (63488,56,128)"| Q2
+    APP -->|"k: [S,N,D] (63488,56,128)"| K2
+
+    class APP aux;
+    class POS,INV,PER,HALF,FREQ,CS,ROT aux;
+    class Q,K,Q2,K2 aux;
+</div>
+<div class="diag-cap">图 5：MM-RoPE 频率与施加流程（所有节点 gray/aux；fp64 位置网格、fp32 频率）。</div>
+
+<table>
+  <tr><th colspan="3">图 5 规格表 — MM-RoPE 设计</th></tr>
+  <tr><td>变体</td><td>3D 轴向（t,h,w 各 16 频）+ copy 拼接</td><td>非 LLaMA interleave；rotary_percent 0.75</td></tr>
+  <tr><td>频率</td><td>inv_freq = θ^-(arange(0,32,2)/32), θ=10000, 每轴 16 个</td><td>freqs = cat(cat(t_f,h_f,w_f), cat(t_f,h_f,w_f)) → [S,96]</td></tr>
+  <tr><td>位置网格</td><td>文本 (row,0,0)；视频 t 轴 frame_rescale 5/3 × frame_per_token (1,4,4,4,4) 周期 5；空间 sqrt_area 等距 × INTERP 32；音频 L→w_grid[0], R→w_grid[-1]</td><td>img_position_ids [1,S,3] fp64</td></tr>
+  <tr><td>施加</td><td>仅 q/k；0–95 维旋转，96–127 直通</td><td>_rotate_half；fp32 cos/sin 后转激活 dtype</td></tr>
+  <tr><td>分辨率/时长泛化</td><td>空间坐标按 sqrt_area 归一 + INTERP 32 放大</td><td>支持任意宽高比（1:4–4:1）与时长，无需插值改频率</td></tr>
+  <tr><th colspan="3">与标准变体对比</th></tr>
+  <tr><td>RoFormer</td><td>half-split，base 10000</td><td>一维位置</td></tr>
+  <tr><td>LLaMA</td><td>interleaved，base 10000</td><td>一维位置</td></tr>
+  <tr><td>H3 MM-RoPE</td><td>三轴 cat+copy，θ=10000，rot 96/128</td><td>t/h/w 三维 + 多模态打包网格 <sup><a href="#r1">[1]</a><a href="#r2">[2]</a></sup></td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>img_position_ids</td><td>[1,63488,3]</td><td>fp64</td></tr>
+  <tr><td>freqs / cos / sin</td><td>[63488,96]</td><td>fp32（缓存 buffer inv_freq 亦 fp32）</td></tr>
+  <tr><td>q / k</td><td>[63488,56,128]</td><td>bf16</td></tr>
+</table>
+
+<h3 id="sec2-5">2.5 输入/输出层与打包序列布局（patchify · TokenRefiner · final_layer）</h3>
+<p>视频/音频潜变量经 <code>patch_proj</code>（fp32）嵌入为行；文本经 <code>condition_proj</code>（5120→5376）后先过 2 层 <b>TokenRefiner</b>（无 AdaLN/RoPE 的标准 pre-norm 块，仅精炼文本行），三者按 <code>index_add_</code> 组装成 [S,5376] 打包序列。输出侧 <code>final_layer</code> 用单模态 2 分支 AdaLN 调制后，双头各自预测视频 [R,96] 与音频 [R,32] logits（fp32 权重，保留全精度）。<sup><a href="#r2">[2]</a></sup></p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    T["text_rows"]
+    A["audio_rows"]
+    V["video_rows"]
+    C["keyframe_rows"]
+    R["ref_block_rows"]
+    PACK["pack_sequence"]
+    X["x"]
+    FINAL["final_layer"]
+    VOUT["video_logits"]
+    AOUT["audio_logits"]
+
+    T -->|"text: [L,C] (256,5376)"| PACK
+    A -->|"audio_rows: [R,32] (696,32)"| PACK
+    V -->|"video_rows: [R,96] (62496,96)"| PACK
+    C -.->|"fl2va_keyframe"| PACK
+    R -.->|"ref_rows: [R,C] (varies,5376)"| PACK
+    PACK -->|"x: [B,S,C] (1,63488,5376)"| X
+    X -->|"x: [B,S,C] (1,63488,5376)"| FINAL
+    FINAL --> VOUT
+    FINAL --> AOUT
+
+    class FINAL key;
+    class T,A,V,C,R,PACK,X,VOUT,AOUT aux;
+</div>
+<div class="diag-cap">图 6：打包序列布局（[text · cond · audio 2t · video · pad]，对齐 64；fl2va/ref2va 条件行以虚线接入）。</div>
+
+<table>
+  <tr><th colspan="3">图 6 规格表 — 打包/输入输出层</th></tr>
+  <tr><td>布局</td><td colspan="2">[text L · imgvid_cond C · audio 2·t · video V · pad P]；used 上取整到 64 的倍数</td></tr>
+  <tr><td>video patchify</td><td>(patch) (1,2,2)，行宽 24×1×2×2=96</td><td>einsum 还原 [B,24,T,H,W]</td></tr>
+  <tr><td>audio pack</td><td>[声道,32,T] → [2T,32]（声道主序）</td><td>unpack → [2,32,T]</td></tr>
+  <tr><td>TokenRefiner</td><td>2 层 pre-norm 块（无 AdaLN/RoPE），final RMSNorm</td><td>仅作用于文本行；skip_sequence_parallel=True</td></tr>
+  <tr><td>final_layer</td><td>(video_out) 5376→96, (audio_out) 5376→32, AdaLN 2 分支</td><td>norm → 单模态 shift/scale → 双头输出</td></tr>
+  <tr><th colspan="3">系列差异（t2va / fl2va / ref2va）</th></tr>
+  <tr><td>t2va</td><td colspan="2">无条件行；音频无参考（audio_update_mask 全 1）</td></tr>
+  <tr><td>fl2va</td><td colspan="2">cond_rows = 关键帧数 × frame_rows（首帧/末帧/双帧签名 (0,),(-1,),(0,-1)）；条件行锚定 0.999</td></tr>
+  <tr><td>ref2va</td><td colspan="2">ref_blocks 序列（image / audio / video+audio），视频参考携带自身音轨；update_mask 与 audio_update_mask 区分参考/目标</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>video/audio 行</td><td>[62496,96] / [696,32]</td><td>fp32（噪声/条件路径）</td></tr>
+  <tr><td>packed x</td><td>[1,63488,5376]</td><td>bf16</td></tr>
+  <tr><td>video/audio logits</td><td>[62496,96] / [696,32]</td><td>fp32</td></tr>
+</table>
+
+<h3 id="sec2-6">2.6 文本/视觉编码器（Qwen3-VL-32B 前 50 层）</h3>
+<p>文本编码器复用 Qwen3-VL-32B 完整预训练权重，仅保留前 50 个 decoder 层，向主干提供第 50 层的非归一化隐状态 [seq,5120] bf16（约 51.5 GB / BF16）。vLLM-Omni 用 vLLM 风格 TP 原语重实现，使编码器可跨 <code>--text-encoder-tp-size</code> 张量并行分片（消除 DiT 主 rank 显存热点）。视觉 tower 每卡复制（约 1.2 GB），DeepStack 视觉特征注入前若干层。<sup><a href="#r2">[2]</a><a href="#r3">[3]</a></sup></p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    IDS["input_ids"]
+    PV["pixel_values"]
+    EMB["embed_tokens"]
+    VIS["vision_tower"]
+    H0["inputs_embeds"]
+    LAY["decoder_layer ×50"]
+    OUT["hidden"]
+    MRO["MRoPE"]
+    DS["deepstack_features"]
+
+    IDS -->|"ids: [L] (256)"| EMB
+    EMB -->|"emb: [L,C] (256,5120)"| H0
+    PV -->|"pixels: [P,C] (varies)"| VIS
+    VIS -->|"features: [P,C] (varies)"| H0
+    H0 --> LAY
+    MRO -.->|"position_ids: [3,1,L] (3,1,256)"| LAY
+    DS -.->|"deepstack_inject"| LAY
+    LAY -->|"hidden: [L,C] (256,5120)"| OUT
+
+    class EMB,VIS,LAY key;
+    class IDS,PV,H0,OUT,MRO,DS aux;
+</div>
+<div class="diag-cap">图 7：Qwen3-VL-32B 前 50 层编码器（TP 分片；vision tower 复制）。</div>
+
+<table>
+  <tr><th colspan="3">图 7 规格表 — Qwen3-VL 编码器</th></tr>
+  <tr><td>文本主干</td><td>(layers) 50（保留 0–49），(hidden) 5120, (heads) 64/8 GQA, (head_dim) 80</td><td>输出第 50 层非归一化隐状态，跳过 lm_head 与最终 norm</td></tr>
+  <tr><td>视觉 tower</td><td>(patch) 2, (temporal_patch) 2, (spatial_merge) 2, 约 1.2GB bf16</td><td>每 encoder rank 复制；DeepStack 特征注入前 len(deepstack_visual_indexes) 层</td></tr>
+  <tr><td>位置编码</td><td>M-RoPE（Qwen3-VL 文本），(θ/rope_theta) 来自配置，(mrope_section) 来自配置</td><td>图像/视频 token 经 interleaved mrope</td></tr>
+  <tr><td>TP 分片</td><td>vocab-parallel embed；column QKV/gate_up 本地分片；row down/o 全归约（fp32 累加）</td><td>每 encoder rank 最终持有完整 [seq,5120]</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>hidden / 权重</td><td>[256,5120]</td><td>bf16（plain weights；all-reduce 走 fp32 累加）</td></tr>
+</table>
+
+<h3 id="sec2-7">2.7 视频 VAE（H3-VisualVAE f16t4d24）</h3>
+<p>时间因果视频自编码器：空间压缩 16×、时间压缩 4×、24 个潜通道（f16t4d24），并在潜空间做学习优化。编码后潜变量先按 (1,2,2) patchify 成 96 维 token 行（有效空间下采样 32×）。官方在编码器训练后额外训练 ViT 解码器以降低解码成本。vLLM-Omni 中编码采样用 <code>use_fp16_latent=True</code>，归一化与 patchify 在 CPU fp32 完成；解码在 fp16 autocast 下执行。<sup><a href="#r1">[1]</a><a href="#r2">[2]</a></sup></p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    PIX["pixels"]
+    ENC["VAE_encoder"]
+    LAT["latent"]
+    PATCH["patchify"]
+    ROWS["video_rows"]
+    UNP["unpatchify"]
+    DEC["VAE_decoder"]
+    VID["video"]
+
+    PIX -->|"pixels: [C,F,H,W] (1,3,209,768,1344)"| ENC
+    ENC -->|"latent: [C,F',H',W'] (1,24,62,48,84)"| LAT
+    LAT -->|"latent: [C,F',H',W'] (1,24,62,48,84)"| PATCH
+    PATCH -->|"video_rows: [R,96] (62496,96)"| ROWS
+    ROWS -.->|"target_rows"| UNP
+    UNP -->|"latent: [C,F',H',W'] (1,24,62,48,84)"| DEC
+    DEC -->|"video: [C,F,H,W] (1,3,209,768,1344)"| VID
+
+    class ENC,DEC key;
+    class PIX,LAT,PATCH,ROWS,UNP,VID aux;
+</div>
+<div class="diag-cap">图 8：H3-VisualVAE 编码（含 patchify）与解码（ViT 解码器，fp16 autocast）。</div>
+
+<table>
+  <tr><th colspan="3">图 8 规格表 — 视频 VAE</th></tr>
+  <tr><td>压缩</td><td>空间 16×、时间 4×（官方），latent_channels 24</td><td>参考实现按 17n+5 帧对齐 → 5n+2 潜帧（等效约 3.4×）</td></tr>
+  <tr><td>patchify</td><td>(1,2,2)，有效空间下采样 32×</td><td>token 行 96 维 = 24×1×2×2</td></tr>
+  <tr><td>编码</td><td>encode_videos(use_fp16_latent=True)，种子固定（42）</td><td>归一化 (latent−mean)/std 与 patchify 在 CPU fp32</td></tr>
+  <tr><td>解码</td><td>ViT 解码器；fp16 autocast；decode_base 后 revert_tensor</td><td>权重保持 fp32；支持原生 tile 并行</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>权重</td><td>—</td><td>fp32（编码数值敏感，先 fp16 会损失精度）</td></tr>
+  <tr><td>latent / 行</td><td>[1,24,62,48,84] / [62496,96]</td><td>fp32；decode 阶段 fp16 autocast</td></tr>
+</table>
+
+<h3 id="sec2-8">2.8 音频 VAE（H3-AudioVAE）</h3>
+<p>左右声道共享同一编解码器、逐声道独立处理后再重组为立体声。每个声道把 32 kHz 音频压缩为 40 Hz 潜 token（latent_dim 32/声道），并受 VA-VAE 启发的潜空间优化约束。<sup><a href="#r1">[1]</a></sup> 解码在确定性 fp32 上下文（禁用 TF32/cuDNN benchmark）中执行以保证可复现。</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    WAV["waveform"]
+    PRE["preprocess"]
+    ENC["VAE_encoder"]
+    MLAT["latent"]
+    PACK["pack_rows"]
+    ROWS["audio_rows"]
+    UNP["unpack"]
+    DEC["VAE_decoder"]
+    OUT["waveform"]
+
+    WAV -->|"waveform: [B,2,N] (1,2,278400)"| PRE
+    PRE -->|"per_channel: [B,1,N] (1,1,278400)"| ENC
+    ENC -->|"latent: [C,D,T] (2,32,348)"| MLAT
+    MLAT -->|"latent: [C,D,T] (2,32,348)"| PACK
+    PACK -->|"audio_rows: [R,32] (696,32)"| ROWS
+    ROWS -.->|"target_rows"| UNP
+    UNP -->|"latent: [C,D,T] (2,32,348)"| DEC
+    DEC -->|"waveform: [B,2,N] (1,2,278400)"| OUT
+
+    class ENC,DEC key;
+    class WAV,PRE,MLAT,PACK,ROWS,UNP,OUT aux;
+</div>
+<div class="diag-cap">图 9：H3-AudioVAE（逐声道共享编解码器，立体声重组；32 kHz→40 Hz）。</div>
+
+<table>
+  <tr><th colspan="3">图 9 规格表 — 音频 VAE</th></tr>
+  <tr><td>潜率</td><td>32 kHz → 40 Hz</td><td>latent_dim 32/声道；立体声逐声道独立</td></tr>
+  <tr><td>编码</td><td>preprocess → encoder → (可选 pre_block) → mean_proj</td><td>归一化后 reshape 为 [2T,32] 行</td></tr>
+  <tr><td>解码</td><td>decode(latent×std+mean) → [1,2,N]</td><td>fp32 确定性上下文（关 TF32/cudnn.benchmark）</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>权重</td><td>—</td><td>fp32</td></tr>
+  <tr><td>latent / waveform</td><td>[2,32,348] / [1,2,278400]</td><td>fp32</td></tr>
+</table>
+
+<h2 id="sec3">3. 推理优化</h2>
+
+<h3 id="sec3-1">3.1 计算量与计算强度</h3>
+<p>按 §2 关键模块核算一次前向 FLOPs（主示例 T2VA，S=63,448 打包 used、C=5376、ffn=14336、N=56、D=128）。</p>
+<table>
+  <tr><th>模块（§2）</th><th>算子</th><th>FLOPs</th><th>值</th></tr>
+  <tr><td rowspan="4">MiniMaxH3DiTBlock ×50<br/>（每层 S=63,448）</td><td>QKV_proj</td><td>2·S·C·(3·inner)</td><td>≈1.47e13</td></tr>
+  <tr><td>flash_attn（QKᵀ+·V）</td><td>4·N·S²·D</td><td>≈1.15e14（占每层 ≈70%）</td></tr>
+  <tr><td>out_proj</td><td>2·S·inner·C</td><td>≈4.89e12</td></tr>
+  <tr><td>MLP（fc1+fc2）</td><td>4·S·C·ffn + 2·S·ffn·C</td><td>≈2.93e13</td></tr>
+  <tr><td colspan="2">每层合计</td><td></td><td>≈1.64e14</td></tr>
+  <tr><td>50 层主干</td><td></td><td>×50</td><td>≈8.22e15 / 前向</td></tr>
+  <tr><td>TokenRefiner ×2 + 嵌入/输出头</td><td>（S=256 文本域，占比极小）</td><td></td><td>≈1e11</td></tr>
+  <tr><td>一次生成</td><td>50 步 × 1 前向（CFG 蒸馏）</td><td></td><td>≈4.11e17 ≈ 0.41 EFLOPs</td></tr>
+</table>
+<p>算术强度：GEMM 权重复用强度 ≈ 2S/2 = S ≈ 6.3e4 FLOPs/byte（bf16），远超 H100/B300 量级机器平衡（≈300–500）→ <b>计算受限（compute-bound）</b>。注意：FLOPs 按打包 <i>used</i> 序列计算；pad 行（本例 40 行）仅产生微不足道的额外 GEMM。注意力 O(S²) 是每层绝对主导（≈70%），ref2va 因参考块扩大打包序列，注意力占比进一步上升。</p>
+
+<h3 id="sec3-2">3.2 多卡并行</h3>
+<p>官方 recipe 验证的 4×B300 最佳配置：<b>Ulysses 序列并行（USP 4）+ VAE tile 补丁并行（VPP4）+ 区域 torch.compile + FlashAttention</b>，Ring/TP 保持 1；可选 <code>--text-encoder-tp-size N</code> 对 Qwen3-VL 编码器做独立张量并行。<sup><a href="#r3">[3]</a></sup></p>
+<table>
+  <tr><th>策略</th><th>通信机制</th><th>通信量（本模型）</th><th>适用结论</th></tr>
+  <tr><td>Ulysses SP（R=4）</td><td>每层 2 次 all-to-all（QKV 出/注意力出，序列↔头交换）</td><td>≈ 2×(S·inner/R)·2B ≈ 0.45 GB/层 → ×50 ≈ 23 GB/rank/前向</td><td>NVLink ≈1.8 TB/s → ≈13 ms/前向，约占计算 1–2%；长序列主导 → SP 优</td></tr>
+  <tr><td>text-encoder-TP N</td><td>encoder 组内 row 投影 all-reduce + vocab-parallel embed</td><td>输出 [seq,5120] 全量复制；主 rank 峰值降 (N−1)/N×51.5 GB</td><td>编码器巨大（51.5 GB）→ encoder-TP 消除主 rank 热点</td></tr>
+  <tr><td>VAE VPP（tile）</td><td>原生 tile 补丁并行（VPP=1 或全 DiT 组大小）</td><td>按 patch 块分布编码</td><td>仅支持 H3 原生 tile 模式</td></tr>
+  <tr><td>TP / Ring</td><td>—（官方 4 卡配置保持 1）</td><td>—</td><td>时延敏感小模型可 TP；H3 大序列首选 SP</td></tr>
+</table>
+
+<h3 id="sec3-3">3.3 低精量化</h3>
+<p>主计算 bf16（DiT 全部线性层、MLP、注意力）；fp32 关键路径：patch_proj / time_embedder / final_layer 权重、rope 的 inv_freq buffer、AdaLN 调制索引计算、VAE 全部权重、去噪循环的 x0/Euler 更新（fp32）、文本编码器 row 投影的 fp32 全归约累加。视频 VAE 解码在 fp16 autocast 下运行。官方未发布 fp8 权重（社区可选）。<sup><a href="#r2">[2]</a><a href="#r3">[3]</a></sup></p>
+
+<h3 id="sec3-4">3.4 显存优化</h3>
+<p>DiT 33B bf16 ≈ 66 GB；官方称其中 AdaLN 分支 ≈13B（≈26 GB）可在推理时预计算并缓存，从而不必加载，但 vLLM-Omni 当前全量加载。<sup><a href="#r1">[1]</a><a href="#r2">[2]</a></sup> Qwen3-VL 编码器 ≈51.5 GB。单层激活峰值以 FFN 中间层为主：S×ffn×2 ≈ 1.82 GB/层，注意力约 4·S·C ≈ 2.7 GB。</p>
+<table>
+  <tr><th>场景</th><th>模型</th><th>精度</th><th>权重（DiT + 编码器）</th><th>激活峰值</th><th>说明</th></tr>
+  <tr><td>单卡 + CPU offload</td><td>FL2VA</td><td>bf16</td><td>66 + 51.5 GB（互斥驻留，逐段换入）</td><td>≈3–4 GB</td><td>官方单卡准确率路径 <sup><a href="#r3">[3]</a></sup></td></tr>
+  <tr><td>4×B300 无 offload</td><td>FL2VA</td><td>bf16</td><td>(66 + 51.5/4 via encoder-TP4)/4 ≈ 16.5+12.9 GB</td><td>SP4 摊分 ≈1 GB</td><td>官方吞吐路径 <sup><a href="#r3">[3]</a></sup></td></tr>
+</table>
+<p>FlashAttention 移除 O(S²) 分数矩阵（否则 56×63488²×2 ≈ 451 GB/层，不可行）。SP 将激活与每 rank 注意力显存除以 R。</p>
+
+<h3 id="sec3-5">3.5 FA 稀疏</h3>
+<p>注意力后端为打包 varlen FlashAttention（<code>flash_attn_varlen_func</code>，cu_seqlens 双文档），可配 <code>--diffusion-attention-backend FLASH_ATTN / CUDNN_ATTN / FLASHINFER_ATTN / TORCH_SDPA</code>；Blackwell 上新增 FlashAttention-4（CuTe，`flash-attn-4[cu13]==4.0.0b18`）路径。<sup><a href="#r2">[2]</a></sup> 官方在训练最后阶段引入了原生稀疏注意力（sparse-attention），但<b>初始开源发布仅提供全注意力推理</b>，稀疏实现将后续发布。<sup><a href="#r1">[1]</a></sup></p>
+
+<h3 id="sec3-6">3.6 少步蒸馏</h3>
+<p>H3 是 <b>CFG 蒸馏</b> 检查点：无负分支，每步仅 1 次前向（<code>--cfg-parallel-size</code> 必须为 1）。去噪为 rectified-flow 的 Euler-eta0 更新：x0 = x_t + (1−t)·v，x_{t+1} = (σ_{n+1}/σ_n)·x_t + (1−σ_{n+1}/σ_n)·x0；视频与音频各用独立 time-shift σ 调度（shift 12 / 3），50 步。<sup><a href="#r2">[2]</a><a href="#r3">[3]</a></sup> 官方未发布少步蒸馏权重（50 步为验证工作负载）。</p>
+
+<h3 id="sec3-7">3.7 融合算子</h3>
+<table>
+  <tr><th>算子</th><th>类型</th><th>输入 shape</th><th>输出 shape</th><th>瓶颈</th></tr>
+  <tr><td>RMSNorm（norm1/norm2）</td><td>向量</td><td>[S,5376]</td><td>[S,5376]</td><td>带宽</td></tr>
+  <tr><td>AdaLN scale/shift/gate</td><td>向量</td><td>[S,5376] + idx</td><td>[S,5376]</td><td>带宽</td></tr>
+  <tr><td>QKV 投影</td><td>GEMM</td><td>[S,5376]×[5376,21504]</td><td>[S,21504]</td><td>算力</td></tr>
+  <tr><td>q/k RMSNorm + MM-RoPE</td><td>向量</td><td>[S,56,128]</td><td>[S,56,128]</td><td>带宽</td></tr>
+  <tr><td>FlashAttention varlen</td><td>融合矩阵</td><td>q/k/v [S,56,128]</td><td>[S,56,128]</td><td>算力/带宽</td></tr>
+  <tr><td>O 投影</td><td>GEMM</td><td>[S,7168]×[7168,5376]</td><td>[S,5376]</td><td>算力</td></tr>
+  <tr><td>门控残差</td><td>向量</td><td>[S,5376]</td><td>[S,5376]</td><td>带宽</td></tr>
+  <tr><td>MLP fc1（gate+up）</td><td>GEMM</td><td>[S,5376]×[5376,28672]</td><td>[S,28672]</td><td>算力</td></tr>
+  <tr><td>SiLU·up</td><td>向量</td><td>[S,14336]</td><td>[S,14336]</td><td>带宽</td></tr>
+  <tr><td>MLP fc2</td><td>GEMM</td><td>[S,14336]×[14336,5376]</td><td>[S,5376]</td><td>算力</td></tr>
+</table>
+<p>融合建议：① QKV 已由 <code>QKVParallelLinear</code> 合并为单 GEMM（检查点按 [N,q+k+v] 每头布局经 load_weights 重排）；② AdaLN 调制链（RMSNorm→scale/shift→注意力输入）可折入 GEMM epilogue；③ FFN fc1 的 Linear+SiLU 折入 fc1 epilogue；④ MM-RoPE 与 QK-Norm 可进 FA prologue——vLLM-Omni 的<b>区域 torch.compile</b> 已将「投影→norm→RoPE→块」融合，packed 注意力保持 eager island（<code>@torch.compiler.disable</code>），避免在 FA4 编译器内反复 graph-break；⑤ AdaLN 13B 分支输出可预计算缓存（官方宣称推理部署可免加载）；⑥ 文本投影结果跨 50 步固定，可缓存 k/v。<sup><a href="#r1">[1]</a><a href="#r2">[2]</a></sup></p>
+
+<h3 id="sec3-8">3.8 其他</h3>
+<ul>
+  <li><b>模态专属 AdaLN</b>：注意力/FFN 无模态结构，模态差异收敛到输入/输出层与 AdaLN 分支，训练与推理开销低。<sup><a href="#r1">[1]</a></sup></li>
+  <li><b>打包序列多任务泛化</b>：同一主干经打包布局支持 T2VA / FL2VA / Ref2VA（含多视频参考），是「任务泛化」式系统设计。<sup><a href="#r1">[1]</a></sup></li>
+  <li><b>MM-RoPE 分辨率/时长泛化</b>：空间位置按 sqrt_area 归一 × INTERP 32，支持 1:4–4:1 任意宽高比与 4–15 s 时长，无需频率插值。</li>
+  <li><b>稀疏注意力</b>：训练末阶段引入，推理未开源（后续发布），届时可显著压缩长序列计算量。<sup><a href="#r1">[1]</a></sup></li>
+  <li><b>Blackwell FA4</b>：可选 <code>vllm-omni[fa4]</code>（CuTe/CUTLASS，CUDA 13），Ring 注意力在 sm_103 优先选择 FA4。<sup><a href="#r2">[2]</a></sup></li>
+</ul>
+
+<h2 id="sec4">4. 性能与加速数据</h2>
+<p>以下数据全部来自 vllm-omni PR #5691 的官方 recipe（4×B300，含 1 次排除 warmup 后取 3 次均值）。<sup><a href="#r3">[3]</a></sup></p>
+<h3>性能数据表</h3>
+<table>
+  <tr><th>任务/工作负载</th><th>卡</th><th>分辨率/帧</th><th>配置</th><th>耗时</th><th>来源</th></tr>
+  <tr><td>FL2VA</td><td>4×B300</td><td>1248×768，209 帧</td><td>无 offload、Ulysses4、VAE VPP4 tile、区域 compile、FA</td><td>86.964 s（平均 HTTP 时延）</td><td><a href="#r3">[3]</a></td></tr>
+  <tr><td>Ref2VA（双视频参考）</td><td>4×B300</td><td>1344×768，362 帧</td><td>同上</td><td>784.394 s（模型阶段均值）</td><td><a href="#r3">[3]</a></td></tr>
+  <tr><td>单卡 FL2VA</td><td>1×GPU（≥内存 + 足够系统 RAM）</td><td>768p</td><td>模型级 CPU offload（准确率优先路径）</td><td>未公布时长（PCIe 传输增加时延）</td><td><a href="#r3">[3]</a></td></tr>
+</table>
+<h3>加速效果表</h3>
+<table>
+  <tr><th>加速手段</th><th>前 → 后（时间/显存）</th><th>加速比</th><th>适用</th><th>官方/社区</th></tr>
+  <tr><td>模型级 CPU offload</td><td>33B DiT 与 51.5GB 编码器互斥驻留 → 单卡可跑</td><td>（内存换取时延）</td><td>大模型单卡部署</td><td>官方 [3]</td></tr>
+  <tr><td>Ulysses SP4 + VAE VPP4 + 区域 compile</td><td>4×B300 稳态吞吐（首次请求为编译 warmup）</td><td>多卡近似线性（通信 ≈1–2%）</td><td>长序列（FL2VA 63.5k tokens）</td><td>官方 [3]</td></tr>
+  <tr><td>text-encoder-TP N</td><td>DiT 主 rank 峰值降 (N−1)/N×51.5 GB，其余各 +51.5/N GB</td><td>消除无 offload 峰值热点</td><td>无 offload 多卡</td><td>官方 [3]</td></tr>
+  <tr><td>FlashAttention-4（Blackwell）</td><td>新增 CuTe FA4 路径（flash-attn-4 4.0.0b18）</td><td>Blackwell 注意力加速</td><td>sm_10x/sm_12x + CUDA 13</td><td>官方 [2]</td></tr>
+</table>
+<p class="note">说明：多视频 Ref2VA 显著更慢是因为两个参考视频同时膨胀 Qwen3-VL 视觉序列与打包 DiT 注意力序列；H3 目前每 diffusion batch 仅执行一个生成请求。加速效果均标注官方来源，未包含 GPU 算力对比表。</p>
+
+<h2 id="sec5">5. 参考文献</h2>
+<ol class="ref">
+  <li id="r1"><b>MiniMax H3 模型卡（HuggingFace，一级来源）</b> — MiniMaxAI/MiniMax-H3. <a href="https://huggingface.co/MiniMaxAI/MiniMax-H3">https://huggingface.co/MiniMaxAI/MiniMax-H3</a></li>
+  <li id="r2"><b>vllm-omni PR #5691：[Model] Add MiniMax H3 diffusion support</b>（vllm-omni 参考实现与推理优化来源）. <a href="https://github.com/vllm-project/vllm-omni/pull/5691">https://github.com/vllm-project/vllm-omni/pull/5691</a></li>
+  <li id="r3"><b>vllm-omni MiniMax-H3 Recipe</b> — recipes/MiniMaxAI/MiniMax-H3.md（4×B300 性能与配置来源）. <a href="https://github.com/vllm-project/vllm-omni/blob/7fc737b4151d4b1acd038caa120ca76709f037b5/recipes/MiniMaxAI/MiniMax-H3.md">recipes/MiniMaxAI/MiniMax-H3.md</a></li>
+  <li id="r4"><b>vllm-omni 支持模型文档</b> — docs/models/supported_models.md（MiniMaxH3Pipeline 条目）. <a href="https://github.com/vllm-project/vllm-omni/blob/7fc737b4151d4b1acd038caa120ca76709f037b5/docs/models/supported_models.md">supported_models.md</a></li>
+</ol>
+<h3>底层技术论文</h3>
+<ol class="ref" start="5">
+  <li id="r5">Su et al., <b>RoFormer: Enhanced Transformer with Rotary Position Embedding</b>. arXiv:2104.09864. <a href="https://arxiv.org/abs/2104.09864">https://arxiv.org/abs/2104.09864</a></li>
+  <li id="r6">Qwen Team, <b>Qwen3-VL Technical Report</b>. arXiv:2506.15276. <a href="https://arxiv.org/abs/2506.15276">https://arxiv.org/abs/2506.15276</a></li>
+  <li id="r7">Yao et al., <b>VA-VAE: Reconstruction vs. Generation — Taming Optimization Dilemma in Latent Diffusion Models</b>. arXiv:2501.01423. <a href="https://arxiv.org/abs/2501.01423">https://arxiv.org/abs/2501.01423</a></li>
+  <li id="r8">Dao et al., <b>FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning</b>. arXiv:2207.14141. <a href="https://arxiv.org/abs/2207.14141">https://arxiv.org/abs/2207.14141</a></li>
+  <li id="r9">Lipman et al., <b>Flow Matching for Generative Modeling</b>. arXiv:2210.02747. <a href="https://arxiv.org/abs/2210.02747">https://arxiv.org/abs/2210.02747</a></li>
+</ol>
+<h3>开源组件与文档</h3>
+<ol class="ref" start="10">
+  <li id="r10"><b>vllm-omni 文档</b>（diffusion 并行、attention backends、videos API）. <a href="https://docs.vllm.ai/projects/vllm-omni">https://docs.vllm.ai/projects/vllm-omni</a></li>
+  <li id="r11"><b>SGLang MiniMax-H3 Cookbook</b>（官方推荐的另一推理框架）. <a href="https://docs.sglang.io/cookbook/diffusion/MiniMax/MiniMax-H3">https://docs.sglang.io/cookbook/diffusion/MiniMax/MiniMax-H3</a></li>
+  <li id="r12"><b>MiniMax H3 Community License Agreement</b>. <a href="https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE">https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE</a></li>
+</ol>
+
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({
+    startOnLoad: true,
+    securityLevel: 'loose',
+    htmlLabels: true,
+    theme: 'base',
+    themeVariables: { fontFamily: 'Segoe UI, Microsoft YaHei, sans-serif', fontSize: '13px' }
+  });
+</script>
+<p class="note">提示：Mermaid 图依赖 CDN（cdn.jsdelivr.net），离线打开时图不渲染，正文与表格仍可正常阅读。</p>
+
+</body>
+</html>
