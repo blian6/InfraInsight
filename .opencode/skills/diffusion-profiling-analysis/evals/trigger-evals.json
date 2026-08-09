@@ -1,5 +1,5 @@
 [
-  {"query": "分析一下 D:\\性能分析\\qwen-image\\120333-case0-nostack\\profiling\\e2e\\case0\\rank0\\1 这个昇腾 profiling，出个性能分析报告", "should_trigger": true},
+  {"query": "分析一下 D:\\profiling\\qwen-image\\e2e\\case0\\rank0\\1 这个昇腾 profiling，出个性能分析报告", "should_trigger": true},
   {"query": "帮我看下这个 msprof 数据，通信占了很多，算子耗时和 MFU 怎么样，最后生成 html", "should_trigger": true},
   {"query": "profiling 目录发你了（有 ASCEND_PROFILER_OUTPUT 和 msprof db），看看有没有快慢卡、VAE 和 DiT 各多少，做报告", "should_trigger": true},
   {"query": "昇腾上跑的 Qwen-Image 推理，e2e profiling 的 kernel 融合和通信优化建议，要 html", "should_trigger": true},

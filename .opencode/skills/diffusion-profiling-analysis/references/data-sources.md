@@ -31,7 +31,7 @@ step 数、warmup、设备说明、采样配置。
 PowerShell → Python 的 stdin 会把中文路径按 ANSI 编码破坏。一律走环境变量 + base64：
 
 ```powershell
-$root = "D:\性能分析\...\rank0\1"
+$root = "D:\评测数据\...\rank0\1"
 $env:PF_ROOT_B64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($root))
 ```
 

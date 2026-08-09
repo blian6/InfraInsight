@@ -4,7 +4,7 @@
     {
       "id": 1,
       "eval_name": "zh-path-explicit-report",
-      "prompt": "分析一下 D:\\性能分析\\qwen-image\\120333-case0-nostack\\profiling\\e2e\\case0\\rank0\\1 这个昇腾 profiling，出个性能分析及优化建议报告。",
+      "prompt": "分析一下 D:\\profiling\\qwen-image\\e2e\\case0\\rank0\\1 这个昇腾 profiling，出个性能分析及优化建议报告。",
       "expected_output": "生成自包含中文 HTML 报告，章节 0-7：概览（含 step/block 数、单 block 均值±方差、VAE encode/decode）、DiT 单 block 分析、算子分析(MFU/MBU/AI)、融合算子分析、通信分析、VAE与Host、内存、优化建议。文件名 Qwen-Image_Performance_Analysis.html。",
       "files": [],
       "assertions": [

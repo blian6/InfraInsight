@@ -6,7 +6,7 @@
   { "query": "model architecture breakdown with shape annotations and per-module spec tables for this diffusion repo, output as an HTML report.", "should_trigger": true },
   { "query": "这个文生图/文生视频模型的整体架构和数据流怎么走？帮我写成带规格表和架构图的分析文档。", "should_trigger": true },
   { "query": "写一份语音驱动视频模型（S2V）的推理分析总结：编码器、主干、解码器、推理优化，附每张图的规格表。", "should_trigger": true },
-  { "query": "D:\\research\\Wan2.2 这个仓库，帮我做架构分析报告，含 0-5 章节、目录、统一命名规格，输出 Wan2.2_Architecture_Report.html。", "should_trigger": true },
+  { "query": "Wan2.2 这个仓库，帮我做架构分析报告，含 0-5 章节、目录、统一命名规格，输出 Wan2.2_Architecture_Report.html。", "should_trigger": true },
   { "query": "针对这个 diffusion DiT 模型，分析其 DiT block 的算子融合、计算量/计算强度、多卡并行通信量，并整理成报告。", "should_trigger": true },
   { "query": "我需要一份中文的模型架构分析总结，标题要写明规格和核心变化点，正文先讲 DiT 主干再讲编码器和解码器。", "should_trigger": true },
   { "query": "帮我看一下这个 Python 文件里的函数是怎么实现的，逻辑是什么。", "should_trigger": false },
@@ -17,6 +17,6 @@
   { "query": "帮我 review 这个 pull request 的代码质量。", "should_trigger": false },
   { "query": "这个非生成式的 NLP 工具库怎么用？", "should_trigger": false },
   { "query": "写一个快速排序的 Python 实现。", "should_trigger": false },
-  { "query": "D:\\research\\InfraInsight 仓库里有哪些文件？", "should_trigger": false },
+  { "query": "InfraInsight 仓库里有哪些文件？", "should_trigger": false },
   { "query": "这个数据库表结构要怎么设计索引？", "should_trigger": false }
 ]
