@@ -3,3 +3,7 @@ package.json
 package-lock.json
 bun.lock
 .gitignore
+# Skill eval workspaces (transient artifacts, may contain large profiling copies)
+skills/*-workspace/
+__pycache__/
+*.pyc
