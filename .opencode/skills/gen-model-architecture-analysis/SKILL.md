@@ -148,6 +148,12 @@ Follow the fixed template in `references/report-structure.md` exactly. Key rules
   operator's input/output shapes, and give fusion suggestions (QKV single GEMM,
   GEMM+epilogue, vector-chain, FA already fused, text K/V caching). See
   `references/inference-theory.md` and `references/operator-fusion.md`.
+  **计算强度（§3.1）必须给出昇腾 950 系列性能预估**：以 **Ascend 950PR** 为主（FP16
+  cube ≈445 / vector ≈55 TFLOPs，cube:vector ≈ 8:1，128 GB @ 1.6 TB/s），可选 950DT
+  （≈432.6 / ≈54 TFLOPs，96 GB @ 4.0 TB/s）对照。按 `inference-theory.md` §4 模板输出：
+  T_cube = FLOPs_forward / P_cube、T_vec(带宽) = M_vec / B、未融合串行 ≈ T_cube +
+  T_vec(带宽)、融合掩盖 ≈ T_cube、融合加速 ≈ 1 + T_vec/T_cube、完整生成 = 单前向 ×
+  步数 × CFG_mult，并注明理论口径（不含 kernel 启动/调度器/IO，实际 1.2–1.5×）。
 - §4 性能与加速数据: real-world performance data for different GPUs (official /
   community) and the acceleration effect after applying techniques. Do NOT include a
   per-GPU compute-power (TFLOPS) / relative-ratio table unless explicitly asked. See
@@ -311,7 +317,8 @@ ALWAYS use this exact top-level structure:
 1. 整体架构        — 整体架构图 + 全局规格表（各模型/主干）+ shape 核算表
 2. 关键模块        — DiT/主干优先；子模块架构图；其他模块按重要性；系列差异就地阐述
 3. 推理优化        — 计算量与计算强度 / 多卡并行 / 低精量化 / 显存优化 / FA稀疏 / 少步蒸馏 / 融合算子 / 其他（可扩展）
-                     ＋理论分析（计算量/计算强度、并行通信量/效率、显存估算、DiT Block 算子融合）
+                    ＋理论分析（计算量/计算强度、并行通信量/效率、显存估算、DiT Block 算子融合）
+                    ＋昇腾 950 系列性能预估（950PR 为主，模板见 inference-theory.md §4，必填）
 4. 性能与加速数据  — 不同卡的性能数据 + 加速效果（不含 GPU 算力/相对算力比表，除非用户要求）
 5. 参考文献        — 分类列出 + 正文角标引用
 ```

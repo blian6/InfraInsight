@@ -175,6 +175,12 @@ Numbered subsections (extensible — add more numbers as needed):
    (causal+KV cache vs bidirectional O(S²)), forward count, and the stage-specific
    head (`lm_head` vs `final_layer`) differ — then sum the stages and state which
    dominates. See `references/inference-theory.md` §3.
+   **必填：昇腾 950 系列性能预估** — 本小节末尾必须给出 **Ascend 950PR**（主，FP16
+   cube ≈445 / vector ≈55 TFLOPs、128 GB @ 1.6 TB/s）与可选 950DT 对照的理论耗时：
+   T_cube = FLOPs_forward / P_cube、T_vec(带宽) = M_vec / B（M_vec = Σ(读+写遍数)×
+   元素数×2B(bf16)，模板公式见 `inference-theory.md` §4）、未融合 ≈ T_cube +
+   T_vec(带宽)、融合掩盖 ≈ T_cube、融合加速 ≈ 1 + T_vec/T_cube、完整生成 = 单前向 ×
+   步数 × CFG_mult；注明理论口径（不含 kernel 启动/调度器/IO，实际 1.2–1.5×）。
 2. **多卡并行** — weight sharding (FSDP), sequence parallelism (e.g. DeepSpeed
    Ulysses all-to-all head↔sequence), multi-GPU launch config, sync.
    **Include theoretical analysis**: estimate the communication volume and

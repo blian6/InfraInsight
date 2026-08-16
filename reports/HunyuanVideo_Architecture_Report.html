@@ -513,6 +513,19 @@ flowchart TD
 <p>每次前向 ≈ 20×2.15e14 + 40×2.08e14 ≈ <strong>1.26e16（12.6 PFLOPs）</strong>；50 步生成 ≈ 6.3e17 ≈ <strong>0.63 EFLOPs</strong>（cfgdistill 无 CFG 双前向）。注意力占比 ≈ 83%（S² 主导）。</p>
 <div class="note">计算强度：GEMM 权重重用 ≈ 2S/b ≈ 2×119056 ≈ <strong>2.4e5 FLOPs/字节</strong>（bf16），远超机器平衡（H100 ≈ 295、RTX 4090 ≈ 165）→ 判定 <strong>compute-bound</strong>，应优先降低 FLOPs（FP8、少步蒸馏、序列并行收缩每 rank 的 S² 注意力）。</div>
 
+<h4 id="ascend-950pr">昇腾 950PR 性能预估</h4>
+<p>按昇腾 950PR 规格评估（华为官方发布：FP16 总算力 ≈500 TFLOPs，cube ≈445 / vector ≈55 TFLOPs，cube:vector ≈ 8:1，128 GB @ 1.6 TB/s）。</p>
+<table>
+  <tr><th>单前向（720×1280、129 帧、50 步）</th><th>耗时</th></tr>
+  <tr><td>T_cube（算力受限）</td><td>≈28.3 s</td></tr>
+  <tr><td>T_vec（带宽，M_vec≈1053 GB）</td><td>≈0.66 s（≈2.3%）</td></tr>
+  <tr><td>未融合串行</td><td>≈29.0 s</td></tr>
+  <tr><td>融合充分掩盖</td><td>≈28.3 s</td></tr>
+  <tr><td>融合加速比</td><td>≈1.02×</td></tr>
+  <tr><td>完整生成（未融合 → 融合）</td><td>≈1449 s → ≈1416 s</td></tr>
+</table>
+<div class="note">理论耗时口径：不含 kernel 启动、调度器、IO 等，实际部署通常为理论的 1.2–1.5×；950PR 带宽 1.6 TB/s 下 vector 带宽占比约 2.3%，算子融合收益约 1.02×（带宽越低融合收益越大）。</div>
+
 <h3>3.2 多卡并行（官方 xDiT USP + 理论）</h3>
 <p>官方集成 xDiT 的统一序列并行（USP，Ulysses + Ring）<sup><a href="#ref11">[11]</a></sup><sup><a href="#ref16">[16]</a></sup>：<code>parallelize_transformer</code> 把 latent 按高/宽切 <code>ulysses_degree × ring_degree</code> 份，RoPE 频率同步切分，每块注意力替换为 <code>xFuserLongContextAttention</code>，输出端 all_gather 还原。官方实测 8×GPU 约 337.58s（相对单卡 1904.08s，5.64×）<sup><a href="#ref2">[2]</a></sup>。</p>
 <p><strong>理论</strong>（按 inference-theory 公式<sup><a href="#ref1">[1]</a></sup>）：Ulysses 每次前向全量通信 ≈ L·2·B·S·(N·D)·c ≈ 60·2·119056·3072·2 ≈ <strong>87.8 GB</strong>，每 rank ≈ 87.8/R（R=8 时 ≈ 11 GB）。注意力算力 ∝ S²、SP 通信 ∝ S → 比值 ∝ S，序列越长 SP 越优（本模型 S=119056 属超长序列）；对比 TP（通信 ∝ B·S·H，FFN 友好、延迟低）与 FSDP（通信 ∝ P·c，模型巨大时）。结论：长序列 → SP 正确选择；本模型官方仅提供序列并行（未切分权重）。</p>

@@ -654,6 +654,19 @@ flowchart TD
 <p>每 MoE 层 ≈ 1.9e14 FLOPs（注意力占 ~87%）；40 层 ≈ 7.5e15/前向；preview 100 步 ≈ 7.5e17 ≈ <b>0.75 EFLOPs</b>。refiner（S=1029160，窗口 K≈1.6e4）每层 ≈ 4.6e14（窗口注意力 1.35e14 + QKV/O 1.38e14 + MLP 1.84e14），30 层 × 5 步 ≈ <b>0.07 EFLOPs</b>。两阶段合计 ≈ 0.82 EFLOPs，preview 占绝对主导（~11×，因为 100 步）。</p>
 <p>计算强度：权重复用 ≈ 2S（bf16）≈ 1.16e5 FLOPs/byte，即便 cp=8 后每 rank S/8≈1.45e4 也有 ~2.9e4 ≫ H100 平衡点（~295），结论为<b>计算受限</b>——优化重点是减 FLOPs（稀疏激活、步蒸馏、序列并行降 S²）。</p>
 
+<h4 id="ascend-950pr">昇腾 950PR 性能预估</h4>
+<p>按昇腾 950PR 规格评估（华为官方发布：FP16 总算力 ≈500 TFLOPs，cube ≈445 / vector ≈55 TFLOPs，cube:vector ≈ 8:1，128 GB @ 1.6 TB/s）。MAGI-2 为统一主干，两阶段均为 DiT 去噪（无自回归阶段）：preview 单前向 F≈7.5e15 FLOPs（S=116188，CFG-2 已折叠进序列维，40 层），refiner 单前向 F≈1.38e16 FLOPs（S=1029160，窗口注意力，30 层）。</p>
+<table>
+  <tr><th>单前向（preview / refiner，CFG-2 已折叠进序列维）</th><th>耗时</th></tr>
+  <tr><td>T_cube（算力受限）</td><td>≈16850 / 31010 ms</td></tr>
+  <tr><td>T_vec（带宽，M_vec≈2.7e3 / 5.1e3 GB）</td><td>≈1670 / 3160 ms（≈9%）</td></tr>
+  <tr><td>未融合串行</td><td>≈18530 / 34170 ms</td></tr>
+  <tr><td>融合充分掩盖</td><td>≈16850 / 31010 ms</td></tr>
+  <tr><td>融合加速比</td><td>≈1.10×</td></tr>
+  <tr><td>完整生成（未融合 → 融合，100×preview + 5×refiner）</td><td>≈2024 s → ≈1840 s（≈34 → 31 min）</td></tr>
+</table>
+<div class="note">理论耗时口径：不含 kernel 启动、调度器、IO 等，实际部署通常为理论的 1.2–1.5×；950PR 带宽 1.6 TB/s 下 vector 带宽占比约 9%，算子融合收益约 1.10×（带宽越低融合收益越大）。</div>
+
 <h3 id="sec4-2">4.2 多卡并行（通信量理论）</h3>
 <p>8× Hopper，cp_size=8、ep_size=8、dp=1（单样本）。</p>
 <table>

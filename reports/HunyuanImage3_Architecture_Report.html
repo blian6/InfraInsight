@@ -621,6 +621,19 @@ flowchart TD
 <p><strong>结论</strong>：两阶段共享同一 MoE 主干，MoE 专家 GEMM 在各自阶段都是主要算子；但 AR 是廉价的「规划/条件」阶段（Q=1 因果 + KV cache、lm_head 输出 token），DiT 固定 S=4097 双向 O(S²) × 100 前向占绝对主导（≈860×）。AR 每 token 的 MoE（≈4.5e8）与 lm_head（≈1.1e9）是其主要 GEMM，DiT 的 MoE 是最大算子。</p>
 <p><strong>算术强度与 Roofline：</strong>GEMM 权重复用强度 ≈ 2S/字节 = 2×4097/2 ≈ 4097 FLOPs/B（bf16），远超机器平衡点（H100 ≈ 989 TFLOPs/3.35 TB/s ≈ 295；RTX 4090 ≈ 165），故 DiT 主干为<strong>算力受限（compute-bound）</strong><sup><a href="#ref8">[8]</a></sup> → 优化重点是减 FLOPs（fp8、步数蒸馏、专家并行降每卡 MoE、序列并行降每卡 S² 注意力）；norm/调制/RoPE 等向量链为带宽受限。AR decode 每步 Q=1，其 GEMM 强度 ≈ 2C/字节 ≈ 4096 FLOPs/B 仍算力受限，但 lm_head（V=133120）是单步最大 GEMM。</p>
 
+<h4 id="ascend-950pr">昇腾 950PR 性能预估</h4>
+<p>按昇腾 950PR 规格评估（华为官方发布：FP16 总算力 ≈500 TFLOPs，cube ≈445 / vector ≈55 TFLOPs，cube:vector ≈ 8:1，128 GB @ 1.6 TB/s）。以 DiT 稳态步为主任务配置（S=4097，B=1，F=8.6e13 FLOPs/前向；AR 阶段仅占 ≈0.1% 忽略）：</p>
+<table>
+  <tr><th>单前向（DiT S=4097，B=1）</th><th>耗时</th></tr>
+  <tr><td>T_cube（算力受限）</td><td>≈193 ms</td></tr>
+  <tr><td>T_vec（带宽，M_vec≈34.6 GB）</td><td>≈21.6 ms（≈11%）</td></tr>
+  <tr><td>未融合串行</td><td>≈215 ms</td></tr>
+  <tr><td>融合充分掩盖</td><td>≈193 ms</td></tr>
+  <tr><td>融合加速比</td><td>≈1.11×</td></tr>
+  <tr><td>完整生成（未融合 → 融合）</td><td>≈21.5 s → ≈19.3 s</td></tr>
+</table>
+<div class="note">理论耗时口径：不含 kernel 启动、调度器、IO 等，实际部署通常为理论的 1.2–1.5×；950PR 带宽 1.6 TB/s 下 vector 带宽占比约 11%，算子融合收益约 1.11×（带宽越低融合收益越大）。</div>
+
 <h3 id="sec3-2">3.2 多卡并行</h3>
 <table>
 <thead>

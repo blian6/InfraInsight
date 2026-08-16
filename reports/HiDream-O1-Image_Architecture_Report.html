@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HiDream-O1-Image 架构分析报告 · 8B 像素级统一 Transformer（UiT）</title>
+<style>
+  :root {
+    --fg: #1f2328; --muted: #57606a; --border: #d0d7de;
+    --accent: #1668dc; --bg: #f6f8fa; --panel: #ffffff;
+    --core: #d93025; --key: #1668dc; --aux: #6e7781;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    margin: 0; background: var(--bg); color: var(--fg); line-height: 1.65;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 20px 80px; }
+  h1 { font-size: 26px; margin: 8px 0 4px; line-height: 1.35; }
+  .subtitle { color: var(--muted); font-size: 14px; margin-bottom: 20px; }
+  .subtitle b { color: var(--fg); }
+  .toc {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 16px 22px; margin: 18px 0 30px;
+  }
+  .toc h2 { margin: 0 0 10px; font-size: 15px; }
+  .toc ol { margin: 0; padding-left: 22px; }
+  .toc a { color: var(--accent); text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
+  h2.sec {
+    font-size: 21px; border-bottom: 2px solid var(--border);
+    padding-bottom: 6px; margin-top: 44px;
+  }
+  h3 { font-size: 16px; margin-top: 28px; }
+  h4 { font-size: 14.5px; margin-top: 20px; color: #24292f; }
+  table {
+    border-collapse: collapse; width: 100%; margin: 12px 0 20px;
+    font-size: 13px; background: var(--panel);
+  }
+  th, td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #f0f3f6; font-weight: 600; }
+  code {
+    background: #eff1f3; border-radius: 4px; padding: 1px 5px;
+    font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px;
+  }
+  .mermaid { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin: 14px 0 6px; overflow-x: auto; text-align: center; }
+  .diag-cap { font-size: 13px; color: var(--muted); margin: 6px 0 4px; }
+  .code-path { font-size: 12.5px; color: var(--muted); margin: 4px 0 10px; }
+  .note {
+    background: #fff8c5; border: 1px solid #d4a72c; border-radius: 6px;
+    padding: 8px 12px; font-size: 13px; margin: 10px 0;
+  }
+  .refs { font-size: 13.5px; }
+  .refs li { margin-bottom: 6px; }
+  sup a { color: var(--accent); text-decoration: none; font-size: 11px; }
+  .tag { display: inline-block; font-size: 11px; border-radius: 4px; padding: 0 6px; margin-right: 4px; }
+  .tag-official { background: #dafbe1; color: #1a7f37; }
+  .tag-community { background: #ffebe9; color: #cf222e; }
+  .tag-est { background: #fff1e5; color: #bc4c00; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>HiDream-O1-Image 架构分析报告</h1>
+<div class="subtitle">
+  <b>8B 像素级统一 Transformer（UiT）</b> · dim 4096 / 32 头 / 8 KV 头 / 36 层 / head_dim 128 · 无 VAE、无独立文本编码器 · 像素 patch 32×32 ·
+  最高 2048×2048 · full 50 步 / Dev 28 步 · 核心变化：统一 token 空间 / 混合统一注意力 / 时间步 token 注入 / 推理式 Prompt Agent
+</div>
+
+<div class="toc">
+  <h2>目录</h2>
+  <ol>
+    <li><a href="#sec0">0. 模型介绍</a></li>
+    <li><a href="#sec1">1. 整体架构</a></li>
+    <li><a href="#sec2">2. 关键模块</a></li>
+    <li><a href="#sec3">3. 推理优化</a></li>
+    <li><a href="#sec4">4. 性能与加速数据</a></li>
+    <li><a href="#sec5">5. 参考文献</a></li>
+  </ol>
+</div>
+
+<!-- ==================== §0 ==================== -->
+<h2 class="sec" id="sec0">0. 模型介绍</h2>
+<p>
+HiDream-O1-Image 是 HiDream.ai 提出的<strong>原生统一（natively unified）图像生成基础模型</strong>，基于像素级统一 Transformer（UiT）：原始图像像素、文本 token 与任务条件被映射进<strong>单一共享 token 空间</strong>，彻底摒弃外部 VAE 与独立文本编码器，把文生图、指令编辑、主体个性化等任务统一为一次<strong>上下文视觉推理</strong>过程<sup><a href="#ref1">[1]</a></sup>。模型约 8B 参数（初始化自 Qwen3-VL-8B-Instruct<sup><a href="#ref1">[1]</a></sup>），直接在像素空间生成最高 2048×2048 图像，支持长文本渲染、布局/骨架条件与多面板（故事板）生成。相比传统模块化扩散管线，核心变化在于：① 无 VAE 像素空间扩散 + 可学习 patch 嵌入；② 混合统一注意力（文本因果 + 生成 token 全注意力）；③ 时间步作为特殊 token 注入骨干；④ 推理式 Prompt Agent 显式解析隐含知识<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref2">[2]</a></sup>。同一架构可扩展到 200B+（Pro 变体）<sup><a href="#ref1">[1]</a></sup>。
+</p>
+
+<h4>输入规格与序列长度（以 2048×2048 文生图为例）</h4>
+<table>
+  <tr><th>输入</th><th>shape（name: [dims] (values)）</th><th>说明</th></tr>
+  <tr><td>文本 prompt</td><td><code>ids: [1,T] (1,100)</code></td><td>T≈100（示例长 prompt；token 经骨干原生词表）</td></tr>
+  <tr><td>初始噪声</td><td><code>z: [1,3,2048,2048]</code></td><td>高斯噪声 × noise_scale（默认 8.0）</td></tr>
+  <tr><td>像素 patch token</td><td><code>z_t: [1,4096,3072]</code></td><td>L_img = 64×64 = 4096，patch_dim = 3×32×32 = 3072</td></tr>
+  <tr><td>条件参考图（VLM 缩略图）</td><td><code>x_vis: [1,144,4096]</code></td><td>384×384 / patch16 / merge2 → 12×12=144 tokens/图</td></tr>
+  <tr><td>参考图长 token（vinputs 拼接）</td><td><code>ref: [1,L_ref,3072]</code></td><td>K=1 时 max_size=2048 → L_ref ≤ 4096</td></tr>
+  <tr><td>时间步 token</td><td><code>t_emb: [1,4096]</code></td><td>&lt;|tms_token|&gt; 位置替换</td></tr>
+  <tr><td>骨干输入序列</td><td><code>x: [1,4198,4096]</code></td><td>S = T+2+4096 ≈ 4198（+boi +tms；参考图场景再 +L_ref）</td></tr>
+  <tr><td>输出</td><td><code>img: [1,3,2048,2048]</code></td><td>final_layer → 反 patch 化 → 反归一化</td></tr>
+</table>
+
+<!-- ==================== §1 ==================== -->
+<h2 class="sec" id="sec1">1. 整体架构</h2>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    N["noise_z"] -->|"z: [1,3,2048,2048]"| PT["patchify_32"]
+    PT -->|"z_t: [1,4096,3072]"| XE["x_embedder"]
+    XE -->|"x_img: [1,4096,4096]"| CAT["concat_seq"]
+    TXT["text_ids"] -->|"ids: [1,100]"| EMB["embed_tokens"]
+    EMB -->|"x_txt: [1,100,4096]"| CAT
+    VIS["visual_encoder"] -.->|"x_vis: [1,144,4096]"| CAT
+    TE["t_embedder1"] -.->|"t_emb: [1,4096]"| CAT
+    CAT -->|"x: [1,4198,4096]"| BB["Qwen3VLModel<br/>DecoderLayer ×36"]
+    BB -->|"h: [1,4198,4096]"| FL["final_layer2"]
+    FL -->|"x_pred: [1,4198,3072]"| UP["unpatchify_32"]
+    UP -->|"img: [1,3,2048,2048]"| OUT["image"]
+    class BB core;
+    class PT,XE,FL,VIS key;
+    class N,TXT,EMB,TE,CAT,UP,OUT aux;
+</div>
+<div class="diag-cap">图 1：HiDream-O1-Image 整体数据流（2048×2048 示例）。主脊为像素扩散流：噪声 → patchify → 骨干 → 预测头 → unpatchify；文本、参考图视觉特征、时间步嵌入经侧边虚线汇入统一 token 序列。dtype 见规格表。</div>
+<p class="code-path">代码路径：<code>HiDream-O1-Image/models/qwen3_vl_transformers.py:1033</code>（Qwen3VLModel，含 x_embedder / t_embedder1 / final_layer2）· <code>HiDream-O1-Image/models/pipeline.py:106</code>（generate_image 采样循环）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>patchify / unpatchify</td><td>(patch_size) 32, (in_chans) 3</td><td>einops 重排 (H W) (C p1 p2)</td></tr>
+  <tr><td>x_embedder（BottleneckPatchEmbed）</td><td>(in) 3072 → (pca) 1024 → (out) 4096</td><td>两级 Linear（PCA 瓶颈 = hidden/4）</td></tr>
+  <tr><td>t_embedder1（TimestepEmbedder）</td><td>(freq_dim) 256, (max_period) 10000</td><td>正弦 → Linear → SiLU → Linear；替换 &lt;|tms_token|&gt; (id 151673)</td></tr>
+  <tr><td>视觉编码器（Qwen3VLVisionModel）</td><td>(depth) 40, (hidden) 1536, (patch) 16, (merge) 2</td><td>继承 Qwen3-VL-8B 视觉塔；DeepStack merger 输出注入早期解码层</td></tr>
+  <tr><td>final_layer2（FinalLayer）</td><td>(in) 4096 → (out) 3072</td><td>零初始化 Linear；输出每 token 像素 patch 预测</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>z（初始噪声）</td><td>[1,3,2048,2048]</td><td>fp32 初始化（randn）→ bf16 主计算</td></tr>
+  <tr><td>x / h（骨干）</td><td>[1,4198,4096]</td><td>bf16</td></tr>
+  <tr><td>x_pred / img</td><td>[1,4198,3072] / [1,3,2048,2048]</td><td>bf16 → fp32 反归一化 → uint8</td></tr>
+  <tr><td>cos / sin（mRoPE）</td><td>[4198,128]</td><td>fp32（强制 autocast off）</td></tr>
+</table>
+
+<h3 id="sec1-1">1.1 统一命名规格</h3>
+<table>
+  <tr><th>符号</th><th>含义</th><th>示例值</th></tr>
+  <tr><td>B</td><td>batch</td><td>1</td></tr>
+  <tr><td>T</td><td>文本 token 数</td><td>≈100</td></tr>
+  <tr><td>C</td><td>骨干 hidden dim / 通道</td><td>4096（视觉塔 1536）</td></tr>
+  <tr><td>L / L_img / L_ref</td><td>图像/生成/参考 token 序列长</td><td>4096 / 4096 / ≤4096</td></tr>
+  <tr><td>S</td><td>注意力序列长</td><td>≈4198（t2i）</td></tr>
+  <tr><td>N / N_kv</td><td>注意力头数 / KV 头数</td><td>32 / 8（GQA）</td></tr>
+  <tr><td>D</td><td>head_dim</td><td>128</td></tr>
+  <tr><td>H, W</td><td>像素高 / 宽</td><td>2048, 2048</td></tr>
+  <tr><td>ffn</td><td>MLP 中间维</td><td>14336（SwiGLU）</td></tr>
+  <tr><td>K</td><td>参考图张数</td><td>1（编辑）~ 10+（主体）</td></tr>
+</table>
+<p>边标注约定：<code>name: [dims] (values)</code>，dtype 一律进规格表；<span class="tag tag-official">core</span> 红 = DiT 块计算，<span class="tag tag-official">key</span> 蓝 = 其他关键模块，<span class="tag tag-official">aux</span> 灰 = 非关键结构。</p>
+
+<h3>1.2 全局规格表</h3>
+<table>
+  <tr><th>规格项</th><th>HiDream-O1-Image（8B）</th><th>HiDream-O1-Image-Dev</th></tr>
+  <tr><td>参数量</td><td>≈8B（text 7.6B + vision 0.7B + patch 嵌入/头 ~0.05B）<sup>[1]</sup></td><td>同 8B（蒸馏权重）</td></tr>
+  <tr><td>生成范式</td><td>像素空间 flow-matching DiT（无 VAE）</td><td>同左</td></tr>
+  <tr><td>文本编码</td><td>骨干原生词表（无独立文本编码器）</td><td>同左</td></tr>
+  <tr><td>条件编码</td><td>Qwen3-VL 视觉塔 + DeepStack（tech report 称 SigLip-2 系）</td><td>同左</td></tr>
+  <tr><td>分辨率</td><td>最高 2048×2048，11 档预置分辨率吸附</td><td>同左</td></tr>
+  <tr><td>采样步数</td><td>50</td><td>28（DMD + 对抗蒸馏）</td></tr>
+  <tr><td>guidance / shift</td><td>5.0 / 3.0</td><td>0.0 / 1.0</td></tr>
+  <tr><td>调度器</td><td>FlowUniPCMultistepScheduler</td><td>FlashFlowMatchEuler（编辑默认 flow_match）</td></tr>
+  <tr><td>任务</td><td>T2I / 编辑 / 主体 / 长文本 / 布局 / 骨架 / 多面板</td><td>同左（编辑建议用 full）</td></tr>
+</table>
+
+<h3>1.3 shape 核算表（2048×2048 主示例）</h3>
+<table>
+  <tr><th>阶段</th><th>操作</th><th>shape</th><th>依据</th></tr>
+  <tr><td>噪声</td><td>randn × 8.0</td><td><code>[1,3,2048,2048]</code></td><td>pipeline.py:313</td></tr>
+  <tr><td>patchify</td><td>32×32 重排</td><td><code>[1,4096,3072]</code></td><td>L = 64×64 = 4096</td></tr>
+  <tr><td>嵌入</td><td>x_embedder</td><td><code>[1,4096,4096]</code></td><td>pca 1024 → 4096</td></tr>
+  <tr><td>序列拼接</td><td>文本+boi+tms+图</td><td><code>[1,4198,4096]</code></td><td>S = 100+1+1+4096</td></tr>
+  <tr><td>注意力</td><td>q/k/v</td><td><code>[1,32,4198,128]</code> / <code>[1,8,4198,128]</code></td><td>GQA 32/8</td></tr>
+  <tr><td>预测头</td><td>final_layer2</td><td><code>[1,4198,3072]</code></td><td>4096 → 32×32×3</td></tr>
+  <tr><td>unpatchify</td><td>取 gen 位置重排</td><td><code>[1,3,2048,2048]</code></td><td>(z+1)/2 → uint8</td></tr>
+</table>
+<div class="note">配置数值（hidden 4096 / 36 层 / 32 头 / 8 KV 头 / head_dim 128 / ffn 14336 / 视觉塔 depth 40）继承自 Qwen3-VL-8B-Instruct<sup><a href="#ref1">[1]</a></sup>，仓库代码以 <code>model_config.*</code> 引用；最终以发布 checkpoint 的 config.json 为准。代码内硬编码常量：<code>patch_size=32</code>、<code>tms_token_id=151673</code>、<code>CONDITION_IMAGE_SIZE=384</code>、<code>NOISE_SCALE=8.0</code>、<code>fix_point=4096</code>。</div>
+
+<!-- ==================== §2 ==================== -->
+<h2 class="sec" id="sec2">2. 关键模块</h2>
+
+<h3 id="sec2-1">2.1 统一 Transformer 骨干（Qwen3VLModel / 核心解码层 Qwen3VLTextDecoderLayer）</h3>
+<p>
+骨干为 decoder-only Transformer（继承自 Qwen3-VL-8B-Instruct 的语言模型部分），共 <strong>36 层</strong> Qwen3VLTextDecoderLayer，每层 = RMSNorm → Attention → 残差 → RMSNorm → SwiGLU MLP → 残差。全部文本、条件、生成 token 在同一栈内联合上下文推理<sup><a href="#ref1">[1]</a></sup>。下图把「容器总览 + 单层分解」合并为一张图：红框为每层计算核心（Attention / MLP）。
+</p>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    X["x"] -->|"x: [1,4198,4096]"| N1["RMSNorm"]
+    N1 -->|"[1,4198,4096]"| ATTN["Qwen3VLTextAttention"]
+    ATTN -->|"[1,4198,4096]"| A1["add"]
+    X --> A1
+    A1 -->|"[1,4198,4096]"| N2["RMSNorm"]
+    N2 -->|"[1,4198,4096]"| MLP["MLP_SwiGLU"]
+    MLP -->|"[1,4198,4096]"| A2["add"]
+    A1 --> A2
+    A2 -->|"x1: [1,4198,4096]"| NR["RMSNorm"]
+    NR -->|"h: [1,4198,4096]"| FL["final_layer2"]
+    class ATTN,MLP core;
+    class FL key;
+    class X,N1,A1,N2,A2,NR aux;
+</div>
+<div class="diag-cap">图 2：Qwen3VLModel 单层分解（×36）。Attention 与 MLP 为层内计算核心（core），RMSNorm/残差为 aux；层后 RMSNorm → final_layer2 输出像素预测。</div>
+<p class="code-path">代码路径：<code>HiDream-O1-Image/models/qwen3_vl_transformers.py:496</code>（Qwen3VLTextDecoderLayer）· <code>HiDream-O1-Image/models/qwen3_vl_transformers.py:480</code>（Qwen3VLTextMLP，SwiGLU）· <code>HiDream-O1-Image/models/qwen3_vl_transformers.py:358</code>（Qwen3VLTextRMSNorm）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>Qwen3VLTextDecoderLayer</td><td>(hidden) 4096, (ffn) 14336, (act) SiLU(SwiGLU)</td><td>×36 层；无 cross-attn</td></tr>
+  <tr><td>Qwen3VLTextAttention</td><td>(heads) 32, (kv_heads) 8, (head_dim) 128</td><td>q_norm/k_norm（RMSNorm on head_dim）</td></tr>
+  <tr><td>Qwen3VLTextMLP</td><td>(gate/up) 4096→14336, (down) 14336→4096</td><td>Linear→SiLU×Linear（SwiGLU）</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x / x1 / h</td><td>[1,4198,4096]</td><td>bf16 主计算</td></tr>
+  <tr><td>MLP 中间</td><td>[1,4198,14336]</td><td>bf16</td></tr>
+  <tr><td>RMSNorm 统计量</td><td>—</td><td>fp32 内部</td></tr>
+</table>
+
+<h3 id="sec2-2">2.2 混合统一注意力与注意力掩码（Qwen3VLTextAttention + _run_decoder_flash）</h3>
+<p>
+HiDream-O1-Image 调和了「自回归因果」与「扩散全注意力」两种范式（tech report 称 Hybrid Unified Attention）<sup><a href="#ref1">[1]</a></sup>：<strong>文本与条件 token 只做因果注意力</strong>（保持语言建模结构），<strong>生成 token 做全注意力</strong>（获取全局上下文）。仓库实现为 <code>_run_decoder_flash</code> 的<strong>两趟 FlashAttention</strong>：Pass 1 对 AR 位置做 causal 注意力，Pass 2 对全部 token 做双向注意力，再用 <code>index_copy</code> 把 AR 位置替换为因果结果<sup><a href="#ref2">[2]</a></sup>。
+</p>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    X["x"] -->|"x: [1,4198,4096]"| QKV["q_k_v_proj"]
+    QKV -->|"q: [1,32,4198,128]"| P1["Pass1_causal_AR"]
+    QKV -->|"k: [1,8,4198,128]"| P1
+    QKV -->|"v: [1,8,4198,128]"| P1
+    QKV -->|"q: [1,32,4198,128]"| P2["Pass2_full_all"]
+    QKV -->|"k: [1,8,4198,128]"| P2
+    QKV -->|"v: [1,8,4198,128]"| P2
+    ROT["mRoPE"] -.->|"cos_sin: [4198,128]"| P1
+    ROT -.->|"cos_sin: [4198,128]"| P2
+    P1 -->|"out_ar: [1,32,4198,128]"| CP["index_copy"]
+    P2 -->|"out_full: [1,32,4198,128]"| CP
+    CP -->|"[1,4198,4096]"| OP["o_proj"]
+    class QKV,P1,P2,CP,OP core;
+    class X,ROT aux;
+</div>
+<div class="diag-cap">图 3：两趟 FlashAttention（Megatron 式）。Pass1 仅 AR（文本/条件）位置因果；Pass2 全体双向；index_copy 写回 AR 行。token_types：0=AR，1=gen，2=ref，3=tms。</div>
+<p class="code-path">代码路径：<code>HiDream-O1-Image/models/qwen3_vl_transformers.py:1257</code>（_run_decoder_flash 两趟实现）· <code>HiDream-O1-Image/models/qwen3_vl_transformers.py:405</code>（Qwen3VLTextAttention，非 flash 路径 4D 掩码在 1576-1607）· <code>HiDream-O1-Image/models/pipeline.py:294-302</code>（token_types 构造）</p>
+<h4>注意力掩码变体</h4>
+<table>
+  <tr><th>变体</th><th>构造方式</th><th>适用</th></tr>
+  <tr><td>两趟 flash（官方默认）</td><td>Pass1 causal（仅 AR 子集）→ Pass2 全双向 → index_copy 写回</td><td>需要 flash-attn（FA2/FA3）</td></tr>
+  <tr><td>4D 掩码回退</td><td><code>[B,1,S,S]</code>：tril 上三角 -inf，gen 行整行置 0（全注意力）</td><td><code>use_flash_attn=False</code>（未装 flash-attn）</td></tr>
+  <tr><td>CFG 分支</td><td>cond/uncond 两个样本独立前向（batch 内不拼接）</td><td>guidance &gt; 1 时（full 模型）</td></tr>
+</table>
+<p>KV 缓存交互：IP/编辑路径首次前向后缓存 <code>cond_image_embeds</code> / <code>cond_deepstack_image_embeds</code>，后续步复用，不再重跑视觉编码器（pipeline.py:398-400）。</p>
+
+<h3 id="sec2-3">2.3 位置编码（mRoPE + fix_point 偏移）</h3>
+<p>
+骨干采用 Qwen3-VL 的<strong>三维 interleaved mRoPE</strong>（rope_θ=1e6，mrope_section [24,20,20]），cos/sin 在 fp32 计算后按需转回 bf16<sup><a href="#ref2">[2]</a></sup>。定制点在于 <code>get_rope_index_fix_point</code>：视觉（生成/参考）token 的 3D 位置编号从 <strong>fix_point=4096</strong> 之后起算，避免与前置文本位置冲突，与训练阶段对齐<sup><a href="#ref2">[2]</a></sup>。
+</p>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    POS["position_ids"] -->|"pos: [3,1,4198]"| FREQ["inv_freq_theta_1e6"]
+    FREQ -->|"freqs: [3,4198,64]"| MR["interleaved_mrope"]
+    MR -->|"emb: [4198,128]"| CS["cos_sin_fp32"]
+    CS -->|"cos_sin: [4198,128]"| AP["apply_rotary_pos_emb"]
+    Q["q"] --> AP
+    K["k"] --> AP
+    AP -->|"q_rot: [1,32,4198,128]"| FA["flash_attn"]
+    AP -->|"k_rot: [1,8,4198,128]"| FA
+    FP["fix_point_4096"] -.->|"offset"| POS
+    class Q,K,POS,FREQ,MR,CS,AP,FP,FA aux;
+</div>
+<div class="diag-cap">图 4：mRoPE 位置编码。3D 位置（t/h/w 三通道）经 inv_freq 计算频率，interleave 重组后生成 cos/sin（fp32），仅作用于 q/k；视觉 token 位置自 4096 偏移。</div>
+<p class="code-path">代码路径：<code>HiDream-O1-Image/models/utils.py:246</code>（get_rope_index_fix_point）· <code>HiDream-O1-Image/models/qwen3_vl_transformers.py:293</code>（Qwen3VLTextRotaryEmbedding）· <code>HiDream-O1-Image/models/qwen3_vl_transformers.py:378</code>（apply_rotary_pos_emb）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>mRoPE</td><td>(base θ) 1e6, (mrope_section) [24,20,20], (rotate) interleave, (scaling) attention_scaling</td><td>仅 q/k；fp32 计算；cos/sin 按需缓存</td></tr>
+  <tr><td>fix_point 偏移</td><td>(fix_point) 4096</td><td>视觉 token 位置从 4096 起算（训练对齐）</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>position_ids</td><td>[3,1,4198]</td><td>int64</td></tr>
+  <tr><td>cos / sin</td><td>[4198,128]</td><td>fp32（autocast off）→ 按需 bf16</td></tr>
+  <tr><td>q / k</td><td>[1,32,4198,128] / [1,8,4198,128]</td><td>bf16</td></tr>
+</table>
+
+<h3 id="sec2-4">2.4 视觉编码器与 DeepStack（Qwen3VLVisionModel）</h3>
+<p>
+条件（编辑源图/参考主体）先缩放为 384×384 网格（CONDITION_IMAGE_SIZE），由视觉塔编码后经 PatchMerger 投影到共享空间（hidden 4096）替换序列中的图像占位 token。定制点 <strong>DeepStack</strong>：视觉塔中间若干层（<code>deepstack_visual_indexes</code>）的输出经独立 merger 投影，注入文本解码器的<strong>早期层</strong>，实现多层级视觉-语言融合<sup><a href="#ref2">[2]</a></sup>。
+</p>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    PV["pixel_values"] -->|"pv: [1,3,384,384]"| PE["patch_embed_Conv3d"]
+    PE -->|"[1,576,1536]"| ADD["add_pos"]
+    POS["pos_embed"] -.->|"[1,576,1536]"| ADD
+    ADD -->|"[1,576,1536]"| BL["VisionBlock ×40"]
+    BL -->|"[1,576,1536]"| MG["merger"]
+    MG -->|"x_vis: [1,144,4096]"| OUT["masked_scatter"]
+    BL -.->|"mid: [1,576,1536]"| DM["deepstack_merger"]
+    DM -.->|"[1,144,4096]"| INJ["inject_early_layers"]
+    class PE,BL,MG,DM key;
+    class PV,POS,ADD,OUT,INJ aux;
+</div>
+<div class="diag-cap">图 5：视觉编码器（每参考图）。384² → 576 patch（16²）→ 40 层视觉块 → merger → 144 tokens × 4096；DeepStack 中间特征注入解码器早期层。</div>
+<p class="code-path">代码路径：<code>HiDream-O1-Image/models/qwen3_vl_transformers.py:589</code>（Qwen3VLVisionModel，deepstack 结构 615-624）· <code>HiDream-O1-Image/models/qwen3_vl_transformers.py:728</code>（视觉前向，deepstack 提取 770-774）· <code>HiDream-O1-Image/models/qwen3_vl_transformers.py:938</code>（_deepstack_process 注入）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>patch_embed（Conv3d）</td><td>(patch) 16, (t_patch) 2, (in) 3 → (hidden) 1536</td><td>Qwen3-VL 视觉塔</td></tr>
+  <tr><td>VisionBlock</td><td>(depth) 40, (heads) 24, (hidden) 1536</td><td>全注意力层与稀疏层由 config 决定</td></tr>
+  <tr><td>merger</td><td>(in) 1536×merge²=6144 → (out) 4096</td><td>norm → Linear → GELU → Linear</td></tr>
+  <tr><td>deepstack_merger</td><td>(use_postshuffle_norm) True</td><td>按 deepstack_visual_indexes 数量实例化</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>pixel_values</td><td>[1,3,384,384]</td><td>bf16（视觉塔权重 dtype）</td></tr>
+  <tr><td>中间特征 / x_vis</td><td>[1,576,1536] / [1,144,4096]</td><td>bf16</td></tr>
+</table>
+
+<h3 id="sec2-5">2.5 像素嵌入与生成头（BottleneckPatchEmbed / TimestepEmbedder / FinalLayer）</h3>
+<p>
+这是 UiT「无 VAE 像素扩散」的关键：<strong>BottleneckPatchEmbed</strong> 把 32×32×3 像素 patch 经两级 Linear（PCA 瓶颈 hidden/4）投影进共享空间；<strong>TimestepEmbedder</strong> 把时间步编码后替换 &lt;|tms_token|&gt; 位置；<strong>FinalLayer</strong>（零初始化）把每 token 输出映射回 32×32×3 像素 patch 预测<sup><a href="#ref2">[2]</a></sup>。
+</p>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    N["noise_z"] -->|"z: [1,3,2048,2048]"| PT["patchify_32"]
+    PT -->|"z_t: [1,4096,3072]"| BP["BottleneckPatchEmbed"]
+    T["timestep_t"] -->|"t: [1]"| TE["TimestepEmbedder"]
+    TE -->|"t_emb: [1,4096]"| TMS["tms_token_replace"]
+    BP -->|"x_img: [1,4096,4096]"| SEQ["concat"]
+    TMS -->|"[1,4096]"| SEQ
+    SEQ -->|"x: [1,4198,4096]"| BB["Qwen3VLModel"]
+    BB -->|"h: [1,4198,4096]"| FL["FinalLayer"]
+    FL -->|"x_pred: [1,4198,3072]"| UP["unpatchify_32"]
+    UP -->|"img: [1,3,2048,2048]"| OUT["image"]
+    class BP,TE,FL key;
+    class N,PT,T,TMS,SEQ,BB,UP,OUT aux;
+</div>
+<div class="diag-cap">图 6：像素 IO 模块。左脊：噪声 → patchify → BottleneckPatchEmbed；上侧：时间步经 TimestepEmbedder 替换 tms token；右脊：FinalLayer → unpatchify → 图像。</div>
+<p class="code-path">代码路径：<code>HiDream-O1-Image/models/qwen3_vl_transformers.py:947</code>（BottleneckPatchEmbed）· <code>HiDream-O1-Image/models/qwen3_vl_transformers.py:983</code>（TimestepEmbedder）· <code>HiDream-O1-Image/models/qwen3_vl_transformers.py:965</code>（FinalLayer）· <code>HiDream-O1-Image/models/qwen3_vl_transformers.py:1514-1530</code>（tms 替换与 vinputs 拼接）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>BottleneckPatchEmbed</td><td>(patch) 32, (in) 3072 → (pca) 1024 → (out) 4096</td><td>proj1 无 bias，proj2 有 bias；Xavier 初始化</td></tr>
+  <tr><td>TimestepEmbedder</td><td>(freq_dim) 256, (max_period) 10000, (act) SiLU</td><td>sinusoid(t×1000) → MLP；替换 tms_token_id=151673</td></tr>
+  <tr><td>FinalLayer</td><td>(in) 4096 → (out) 3072</td><td>零初始化（权重+偏置）</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>z_t / vinputs</td><td>[1,4096,3072] / [1,8192,3072]（z+ref）</td><td>bf16</td></tr>
+  <tr><td>t_emb</td><td>[1,4096]</td><td>bf16（正弦频率 fp32 内部）</td></tr>
+</table>
+
+<!-- ==================== §3 ==================== -->
+<h2 class="sec" id="sec3">3. 推理优化</h2>
+
+<h3 id="sec3-1">3.1 计算量与计算强度</h3>
+<p>
+按 §2 关键模块名组织 FLOPs 核算（B=1，S=4198，C=4096，ffn=14336，L=36，N=32，N_kv=8，D=128；单次去噪前向）。
+</p>
+<table>
+  <tr><th>模块（§2 章节）</th><th>算子清单</th><th>单算子 FLOPs</th><th>每层合计</th></tr>
+  <tr><td>Qwen3VLTextAttention（2.2）</td><td>Q/K/V/O 投影（4 GEMM）</td><td>4×2·S·C² ≈ 5.64e11</td><td rowspan="3">≈1.73e12/层</td></tr>
+  <tr><td></td><td>QKᵀ（32 头）</td><td>2·N·S²·D ≈ 1.44e11</td></tr>
+  <tr><td></td><td>·V（8 KV 头）</td><td>2·N_kv·S²·D ≈ 3.61e10</td></tr>
+  <tr><td>Qwen3VLTextMLP（2.1）</td><td>up + down（SwiGLU 计 2 个 Linear）</td><td>2×2·S·C·ffn ≈ 9.86e11</td><td>≈9.86e11</td></tr>
+  <tr><td>RMSNorm / mRoPE / 残差（2.1/2.3）</td><td>逐元素</td><td>≈2·S·C 量级</td><td>可忽略</td></tr>
+</table>
+<ul>
+  <li><strong>每前向</strong>：36 层 × 1.73e12 ≈ <strong>6.2e13 FLOPs</strong>（vision 编码仅条件任务首步，且被缓存）</li>
+  <li><strong>full 完整生成</strong>：50 步 × CFG2 = 100 前向 ≈ <strong>6.2 PFLOPs</strong>（2048²）</li>
+  <li><strong>Dev 完整生成</strong>：28 步 × 1 前向（guidance 0）≈ <strong>1.7 PFLOPs</strong>（≈3.6× 削减）</li>
+  <li><strong>计算强度</strong>：权重每元素被 S 个 token 复用 → ≈2S/2 = 4.2e3 FLOPs/byte（bf16），远高于 H100 机器平衡（≈295）→ <strong>计算受限（compute-bound）</strong>；注意力 S² 随分辨率平方增长（2048² → S=4096，1024² → S=1024），高分辨率下注意力占比上升（S=4198 时注意力 ≈ 44%，MLP ≈ 56%）。</li>
+</ul>
+
+<h4 id="sec3-1-1">3.1.1 cube / vector 耗时分析（算力比 1:8 设备）</h4>
+<p>
+把 §3.1 的 FLOPs 按执行单元拆分为 <strong>cube 型</strong>（矩阵 GEMM / FlashAttention，跑在 cube/tensor 单元）与 <strong>vector 型</strong>（逐元素算子：RMSNorm、SiLU、残差、mRoPE、调制，跑在 vector 单元）。
+</p>
+<table>
+  <tr><th>单元</th><th>算子（每层，S=4198/C=4096/ffn=14336）</th><th>FLOPs/层</th><th>FLOPs/前向（×36）</th></tr>
+  <tr><td rowspan="3"><strong>cube 型</strong>（矩阵）</td><td>QKV+O 投影（4 GEMM）</td><td>5.64e11</td><td rowspan="3">≈6.2e13</td></tr>
+  <tr><td>QKᵀ + ·V（FA 内）</td><td>1.80e11</td></tr>
+  <tr><td>MLP up + down（SwiGLU）</td><td>9.86e11</td></tr>
+  <tr><td rowspan="4"><strong>vector 型</strong>（逐元素）</td><td>RMSNorm ×3（attn 前 / MLP 前 / q、k norm）</td><td>3.10e8</td><td rowspan="4">≈1.7e10</td></tr>
+  <tr><td>mRoPE（q、k 旋转）</td><td>4.3e7</td></tr>
+  <tr><td>SiLU（SwiGLU up 输出，[S,ffn]）</td><td>6.0e7</td></tr>
+  <tr><td>残差 add ×2</td><td>6.9e7</td></tr>
+</table>
+<p>
+cube : vector 的 <strong>FLOPs 比 ≈ 3.6e3 : 1</strong>（vector 仅占 ≈0.03%）——transformer 层内 vector 算子计算量天然可忽略，其开销来自访存而非算力。vector 算子是<strong>带宽受限</strong>的：每个逐元素算子都要把整张激活读进/写出 HBM，故其耗时按<strong>访存核算 + HBM 带宽模型</strong>评估：
+</p>
+<table>
+  <tr><th>vector 算子（每层，bf16=2B/元素）</th><th>读/写遍数</th><th>元素数</th><th>字节/层</th></tr>
+  <tr><td>RMSNorm ×2（attn 前 / MLP 前，[S,C]）</td><td>3（统计读 + 归一化读 + 写）</td><td>2×1.72e7</td><td>2.06e8</td></tr>
+  <tr><td>q_norm / k_norm（head_dim 维，[S,C+C/4]）</td><td>3</td><td>2.15e7</td><td>1.29e8</td></tr>
+  <tr><td>mRoPE（q、k 旋转）</td><td>4（读 q、k + 写 q_rot、k_rot）</td><td>2.15e7</td><td>1.72e8</td></tr>
+  <tr><td>SiLU（up 输出，[S,ffn]）</td><td>2（读+写）</td><td>6.02e7</td><td>2.41e8</td></tr>
+  <tr><td>残差 add ×2</td><td>3（读 2 输入 + 写 1 输出）</td><td>2×1.72e7</td><td>2.06e8</td></tr>
+  <tr><td><strong>每层合计</strong></td><td colspan="2">—</td><td><strong>≈9.5e8 B（0.95 GB）</strong></td></tr>
+</table>
+<p>
+<strong>每前向 M_vec = 36 层 × 0.95 GB ≈ 3.4e10 B（34 GB）</strong>——超过 8B 权重本身的 16.8 GB，是算子融合最主要的动机。耗时 <code>T_vec(bw) = M_vec / B</code>（B 为设备标称 HBM 带宽，与 cube 共享总线；<span class="tag tag-est">保守上界</span>：未计 L2 缓存命中，实际可更低）。
+</p>
+<p>
+<strong>设备假设</strong>：cube 峰值算力 P_cube 是 vector 峰值算力 P_vec 的 <strong>8 倍</strong>（P_cube : P_vec = <strong>8 : 1</strong>，如昇腾 AI Core 类典型配置）。归一化 P_cube = 8、P_vec = 1（等价于 P_cube = 1、P_vec = 1/8）。
+</p>
+<table>
+  <tr><th>模型</th><th>公式</th><th>耗时（相对 T_cube=1）</th><th>结论</th></tr>
+  <tr><td>充分使用算力（忽略访存）</td><td>T_vec/T_cube = (FLOPs_vec/FLOPs_cube)×(P_cube/P_vec)</td><td>(1.7e10/6.2e13)×8 ≈ 2.2e-3 ≈ <strong>0.22%</strong></td><td>耗时比例 T_cube : T_vec ≈ 1 : 2.2e-3；vector 纯计算耗时可忽略，瓶颈在 cube</td></tr>
+  <tr><td>充分使用算力 + 串行执行</td><td>T = T_cube + T_vec = T_cube×(1+0.0022)</td><td>≈ 1.0022 × T_cube</td><td>串行代价 &lt;0.3%，可忽略</td></tr>
+  <tr><td>带宽修正（真实瓶颈）</td><td>通用公式：T_vec_bw/T_cube = (M_vec/B) ÷ (FLOPs_cube/P_cube)；M_vec ≈ 3.4e10 B（34 GB，见上方核算表）</td><td>H100 类（P_cube≈1e15 FLOPs/s、HBM 3.35 TB/s）：10 ms / 62 ms ≈ <strong>17%</strong>；昇腾 910B 类（P_cube≈3.76e14、HBM≈0.8 TB/s）：43 ms / 165 ms ≈ <strong>26%</strong></td><td>vector 实际耗时由 HBM 带宽主导，不可忽略；带宽越高占比越低（∝1/B）</td></tr>
+</table>
+<p>
+<strong>融合算子充分掩盖下的耗时</strong>：把 §3.7 的融合建议全部落实（QKV 合并单 GEMM、Linear+SiLU epilogue、残差+norm 链式融合、mRoPE 融入 FA prologue），vector 逐元素运算折叠进 GEMM epilogue / FA 内核、与主矩阵计算流水重叠，其独立 HBM 往返与 kernel 启动被完全掩盖：
+</p>
+<table>
+  <tr><th>方案</th><th>耗时/前向（H100 类归一化）</th><th>说明</th></tr>
+  <tr><td>未融合（独立 vector kernel 串行）</td><td>T_cube + T_vec(bw)：H100 类 ≈ 62 + 10 = <strong>72 ms</strong>；昇腾类 ≈ 165 + 43 = <strong>208 ms</strong></td><td>另含 ~540 次 vector kernel 启动（36 层 × ~15 个）≈ 2–3 ms</td></tr>
+  <tr><td>融合充分掩盖</td><td>≈ <strong>T_cube</strong>：H100 类 62 ms / 昇腾类 165 ms（1.00）</td><td>vector 计算+访存在 epilogue/FA 内被掩盖，34 GB HBM 流量消除</td></tr>
+  <tr><td>加速比</td><td colspan="2"><strong>≈1.17×</strong>（H100 类：72 → 62 ms）；昇腾类 ≈<strong>1.26×</strong>（208 → 165 ms）；full 生成（100 前向）省 ≈1.0 s/图（H100 类）；另省去 ~540 次内核启动</td></tr>
+</table>
+<div class="note">
+关键结论：在 <strong>cube 算力 = 8×vector 算力</strong> 的设备上，<strong>「充分使用算力」时 vector 计算耗时仅占 cube 的 ≈0.22%</strong>（耗时比例 T_cube : T_vec ≈ 1 : 2.2e-3，串行总耗时 ≈1.0022×T_cube），即 vector 瓶颈不是算力而是访存（按访存核算 M_vec≈34 GB/前向 + HBM 带宽模型，占 17%–26%，取决于带宽）；因此融合算子的收益主要来自<strong>消除 vector 的 34 GB HBM 往返与内核启动</strong>，而非削减其算力。融合充分掩盖后总耗时收敛到 T_cube（H100 类 ≈62 ms / 昇腾类 ≈165 ms 每前向），较未融合提速 ≈1.17×–1.26×。
+</div>
+
+<h4 id="sec3-1-2">3.1.2 昇腾 950 系列（950DT / 950PR）理论耗时评估</h4>
+<p>
+依据华为《2026 年 Atlas 650E 服务器技术白皮书》（950DT）与昇腾官方发布（950PR，华为中国合作伙伴大会 2026）规格评估<sup><a href="#ref5">[5]</a></sup>。两芯片同为昇腾 950 代际：<strong>950DT</strong> 面向训练/通用推理（高带宽 4 TB/s），<strong>950PR</strong> 面向 LLM Prefill/推荐（大内存 128 GB、灵衢 2.0 互联）。
+</p>
+<table>
+  <tr><th>芯片规格（FP16）</th><th>Ascend 950DT</th><th>Ascend 950PR</th></tr>
+  <tr><td>cube 算力</td><td>≈432.6 TFLOPs</td><td>≈445 TFLOPs（官方 FP8 1 PFLOPS 反推 ÷2；与 950DT 同量级）</td></tr>
+  <tr><td>vector 算力</td><td>≈54 TFLOPs</td><td>≈55 TFLOPs（同架构 cube:vec ≈ 8:1 假设）</td></tr>
+  <tr><td>内存 / 带宽</td><td><strong>96 GB / 4.0 TB/s</strong></td><td><strong>128 GB / 1.6 TB/s</strong></td></tr>
+  <tr><td>互联</td><td>FullMesh 784 GB/s 双向（框内）</td><td>灵衢 2.0，最大 2 TB/s 双向</td></tr>
+  <tr><td>定位</td><td>训练/通用推理（Atlas 650E 8 卡整机）</td><td>LLM Prefill / 推荐（Atlas 350）</td></tr>
+</table>
+<table>
+  <tr><th>单前向理论耗时（2048²，S=4198）</th><th>950DT</th><th>950PR</th></tr>
+  <tr><td>T_cube（算力受限）</td><td>≈<strong>143 ms</strong></td><td>≈<strong>139 ms</strong></td></tr>
+  <tr><td>T_vec（纯算力）</td><td>≈0.3 ms（0.2%）</td><td>≈0.3 ms（0.2%）</td></tr>
+  <tr><td>T_vec（带宽）</td><td>≈8.5 ms（≈6%）</td><td>≈<strong>21 ms（≈15%）</strong></td></tr>
+  <tr><td>未融合串行合计</td><td>≈152 ms（1.06）</td><td>≈160 ms（1.15）</td></tr>
+  <tr><td>融合充分掩盖</td><td>≈143 ms（1.00）</td><td>≈139 ms（1.00）</td></tr>
+</table>
+<table>
+  <tr><th>完整生成理论耗时</th><th>前向数</th><th>950DT 未融合 → 融合</th><th>950PR 未融合 → 融合</th></tr>
+  <tr><td>full · 2048²（50 步 × CFG2）</td><td>100</td><td>15.2 → <strong>14.3 s</strong></td><td>16.0 → <strong>13.9 s</strong></td></tr>
+  <tr><td>Dev · 2048²（28 步 × 1）</td><td>28</td><td>4.3 → <strong>4.0 s</strong></td><td>4.5 → <strong>3.9 s</strong></td></tr>
+  <tr><td>full · 1024²（S≈1126）</td><td>100</td><td>3.8 → <strong>3.6 s</strong></td><td>4.0 → <strong>3.5 s</strong></td></tr>
+  <tr><td>Dev · 1024²</td><td>28</td><td>1.1 → <strong>1.0 s</strong></td><td>1.1 → <strong>1.0 s</strong></td></tr>
+</table>
+<div class="note">
+显存：权重 16.8 GB + 激活 &lt;1 GB ≈ <strong>17 GB</strong>，在 950DT（96 GB）与 950PR（128 GB）上均单卡完全驻留。纯计算理论耗时（不含 kernel 启动、调度器、IO、首步视觉编码），实际部署通常为理论的 1.2–1.5×。<strong>对比结论</strong>：950PR 带宽（1.6 TB/s）仅为 950DT（4.0 TB/s）的 40%，故同一模型在 950PR 上 vector 带宽占比 ≈15%（vs 950DT ≈6%），算子融合收益 ≈1.15×（vs 950DT ≈1.06×，接近 H100 类 1.17×）——再次印证<strong>带宽越低、融合收益越大</strong>；算力相近时，高带宽芯片（950DT）融合后总耗时更优（143 vs 139 ms 基本打平，但 950DT 未融合即 152 ms &lt; 950PR 融合 139 ms 的差距需融合弥补）。
+</div>
+
+<h3 id="sec3-2">3.2 多卡并行</h3>
+<p>
+仓库推理代码仅 <code>device_map="cuda"</code>（单卡加载）<sup><a href="#ref2">[2]</a></sup>；训练代码痕迹显示 FSDP（t2i 分支的「假视觉前向」注释明确提到 FSDP reduce-scatter 对称性，qwen3_vl_transformers.py:1452-1479）。理论对比：
+</p>
+<table>
+  <tr><th>策略</th><th>通信量（每前向，近似）</th><th>结论</th></tr>
+  <tr><td>FSDP（ZeRO-3）</td><td>≈ P·c ≈ 16.8 GB（8B bf16 逐层 all-gather）</td><td>权重放不下时用；8B 单卡可装，多卡收益有限</td></tr>
+  <tr><td>TP</td><td>≈ L·2·(R−1)/R·B·S·H·c ≈ 36×2×4198×4096×2 ≈ 2.5 GB（R=2）</td><td>延迟敏感场景；MLP 带宽友好</td></tr>
+  <tr><td>SP（Ulysses）</td><td>≈ L·2·B·S·H·c，∝ S</td><td>长序列（高分辨率多参考图）时随 S 增长占优</td></tr>
+</table>
+<p>8B 规模 + 单样本生成 → 官方选择单卡部署；多卡主要面向高并发/大 batch 服务化。</p>
+
+<h3 id="sec3-3">3.3 低精量化</h3>
+<table>
+  <tr><th>位置</th><th>精度</th><th>依据</th></tr>
+  <tr><td>骨干主计算</td><td>bf16（autocast，cache_enabled=False）</td><td>pipeline.py:334</td></tr>
+  <tr><td>噪声初始化</td><td>fp32（randn）→ bf16</td><td>pipeline.py:313-317</td></tr>
+  <tr><td>mRoPE cos/sin</td><td>fp32（强制 autocast off）</td><td>qwen3_vl_transformers.py:347</td></tr>
+  <tr><td>velocity 反推 / CFG</td><td>fp32 计算 → bf16</td><td>pipeline.py:378-383</td></tr>
+  <tr><td>调度器步进</td><td>fp32（model_output.float()）</td><td>pipeline.py:419-421</td></tr>
+  <tr><td>输出反归一化</td><td>fp32 → uint8</td><td>pipeline.py:432-434</td></tr>
+</table>
+<p>仓库不提供 fp8/int8 权重；社区可自行量化（非官方）。<span class="tag tag-est">估算</span> fp8 可再减半显存/带宽。</p>
+
+<h3 id="sec3-4">3.4 显存优化</h3>
+<table>
+  <tr><th>场景</th><th>精度</th><th>权重</th><th>激活峰值</th><th>合计参考</th></tr>
+  <tr><td>单卡（官方路径，2048²）</td><td>bf16</td><td>8.4B×2 ≈ 16.8 GB</td><td>~0.3 GB/层（FFN 中间 120 MB + attn 138 MB）</td><td><span class="tag tag-est">估算</span> ≈ 17.2 GB → 24 GB 卡可跑</td></tr>
+  <tr><td>单卡（K=1 编辑）</td><td>bf16</td><td>16.8 GB</td><td>+ref patches ≈ 25 MB、S≈8.3e3 → ~0.6 GB/层</td><td><span class="tag tag-est">估算</span> ≈ 18 GB</td></tr>
+  <tr><td>多卡 FSDP（R=8，训练）</td><td>bf16</td><td>16.8/8 ≈ 2.1 GB/卡</td><td>激活按序列并行分摊</td><td>训练侧痕迹（FSDP）</td></tr>
+</table>
+<ul>
+  <li>FlashAttention 移除 O(S²) 分数矩阵：无 FA 时 2048² 单层需 32×4198²×2 ≈ 1.1 GB 分数，36 层不可行；两趟实现仍保持 O(S) 显存。</li>
+  <li>条件嵌入缓存（cond_image_embeds / deepstack embeds）在参考图任务中避免每步重跑视觉塔，等价于「条件 KV 缓存」。</li>
+  <li>无需 CPU offload（8B 单卡即可），但代码保留 <code>DEBUG_MEM</code> 环境变量用于显存打印诊断。</li>
+</ul>
+
+<h3 id="sec3-5">3.5 FlashAttention 与双通道机制</h3>
+<ul>
+  <li>支持 <strong>FA2 / FA3</strong>（<code>FA_VERSION=2|3</code> 环境变量选择，auto 自动探测，qwen3_vl_transformers.py:29-44）。</li>
+  <li>官方两趟模式（Pass1 causal + Pass2 full + index_copy）本质是「掩码变体的 kernel 化实现」，避免构造 4D 掩码；未装 flash-attn 时退回 4D 掩码路径（pipeline.py:341 需手动改 False）。</li>
+  <li>非 varlen 用法：CFG 的 cond/uncond 为两个独立 batch 样本，不折叠进序列（不同于单流统一骨干的 cu_seqlens 打包）。</li>
+</ul>
+
+<h3 id="sec3-6">3.6 少步蒸馏（官方 Dev）</h3>
+<ul>
+  <li>官方蒸馏：full（50 步）→ <strong>Dev（28 步）</strong>，采用 <strong>DMD + 对抗学习</strong>（L = L_DMD + λ_diff·L_diff + λ_adv·L_adv，判别器用冻结教师骨干的多级特征）<sup><a href="#ref1">[1]</a></sup>。</li>
+  <li>Dev 推理配方：guidance 0（单前向/步）、shift 1.0、预定义 28 个 <code>DEFAULT_TIMESTEPS</code>、flash 调度器 + 每步噪声缩放（7.5→7.5 线性）+ 噪声裁剪（noise_clip_std=2.5）<sup><a href="#ref2">[2]</a></sup>。</li>
+  <li>相对 full：步数 50→28（×1.79）+ 每步前向 CFG2→1（×2）≈ 总前向 <strong>3.6× 削减</strong>。<span class="tag tag-official">官方特性</span></li>
+</ul>
+
+<h3 id="sec3-7">3.7 融合算子</h3>
+<table>
+  <tr><th>算子</th><th>类型</th><th>输入 shape</th><th>输出 shape</th><th>瓶颈</th></tr>
+  <tr><td>RMSNorm（attn/MLP 前）</td><td>向量</td><td>[1,4198,4096]</td><td>同左</td><td>带宽</td></tr>
+  <tr><td>Q/K/V 投影</td><td>矩阵 GEMM</td><td>[1,4198,4096] × [4096,4096]</td><td>[1,4198,4096]</td><td>算力</td></tr>
+  <tr><td>q_norm / k_norm（RMSNorm）</td><td>向量</td><td>[1,4198,128]</td><td>同左</td><td>带宽</td></tr>
+  <tr><td>mRoPE</td><td>向量（复数乘）</td><td>[1,32,4198,128]</td><td>同左</td><td>带宽</td></tr>
+  <tr><td>FlashAttention（两趟）</td><td>已融合矩阵</td><td>q/k/v [1,32,4198,128]</td><td>[1,32,4198,128]</td><td>算力</td></tr>
+  <tr><td>O 投影 / MLP up / down</td><td>矩阵 GEMM</td><td>× [4096,4096] / [4096,14336]</td><td>—</td><td>算力</td></tr>
+  <tr><td>残差 add / SiLU</td><td>向量</td><td>[1,4198,4096] / [1,4198,14336]</td><td>同左</td><td>带宽</td></tr>
+</table>
+<table>
+  <tr><th>融合建议</th><th>节省</th><th>状态</th></tr>
+  <tr><td>QKV 合并单 GEMM（[4096, 3×4096]）</td><td>2 次 kernel 启动 + HBM 往返</td><td>社区/编译器可做</td></tr>
+  <tr><td>Linear + SiLU（MLP up）epilogue 融合</td><td>1 次 14336 维中间 HBM 往返</td><td>cuBLASLt/CUTLASS/Inductor</td></tr>
+  <tr><td>残差 + 门控链式融合（跨层边界）</td><td>多次逐元素 kernel</td><td>编译器可做</td></tr>
+  <tr><td>mRoPE 融入 FA prologue</td><td>q/k 旋转的 HBM 往返</td><td>kernel 级可选</td></tr>
+  <tr><td>条件视觉嵌入缓存（IP/编辑）</td><td>每步重跑视觉塔的完整前向</td><td><span class="tag tag-official">官方已实现</span>（pipeline.py:398-400）</td></tr>
+</table>
+
+<h3 id="sec3-8">3.8 其他</h3>
+<ul>
+  <li><strong>推理式 Prompt Agent</strong>：本地 Gemma-4-31B-it 或任意 OpenAI 兼容 API 双后端，SCALIST 框架显式解析隐含知识/布局/文字渲染后改写 prompt<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref4">[4]</a></sup>。<span class="tag tag-official">官方特性</span></li>
+  <li><strong>分辨率适配</strong>：11 档预置分辨率按宽高比最近吸附（utils.py:10-22）；<code>--keep_original_aspect</code> 以单张参考图尺寸为目标（编辑保比例）。</li>
+  <li><strong>布局/骨架条件</strong>：布局 bbox 渲染为黑底彩框图 + 参考图同色边框（颜色-主体对应），骨架用多参考图直传。<span class="tag tag-official">官方特性</span></li>
+  <li><strong>扩展性</strong>：同架构已缩放至 200B+（Pro），验证像素级 UiT 的 scaling law<sup><a href="#ref1">[1]</a></sup>。</li>
+</ul>
+
+<!-- ==================== §4 ==================== -->
+<h2 class="sec" id="sec4">4. 性能与加速数据</h2>
+<div class="note">仓库/技术报告未提供实测推理耗时与峰值显存（无官方时间数据表）；下列为官方评测得分与官方加速特性，实测数值标注「无官方数据」。</div>
+
+<h3>4.1 官方评测数据（text-to-image）</h3>
+<table>
+  <tr><th>基准</th><th>HiDream-O1-Image (8B)</th><th>对比参考</th><th>来源</th></tr>
+  <tr><td>GenEval Overall</td><td><strong>0.90</strong>（<u>第二</u>）</td><td>Qwen-Image 0.87、FLUX.2 0.87、GPT Image 2 0.89</td><td>[1][2]</td></tr>
+  <tr><td>DPG-Bench Overall</td><td><strong>89.83</strong>（<u>第二</u>）</td><td>Qwen-Image 88.32、FLUX.2 87.57</td><td>[1][2]</td></tr>
+  <tr><td>HPSv3 All</td><td><strong>10.37</strong>（<u>第二</u>）</td><td>Qwen-Image 9.94、GPT Image 2 10.21</td><td>[1][2]</td></tr>
+  <tr><td>CVTG-2K Average</td><td><strong>0.9128</strong>（<u>第二</u>）</td><td>FLUX.2 0.8926、Qwen-Image 0.8288</td><td>[1][2]</td></tr>
+  <tr><td>LongText-Bench EN / ZH</td><td><strong>0.979 / 0.978</strong></td><td>Nano Banana 2.0 0.980 / 0.965</td><td>[1][2]</td></tr>
+  <tr><td>Arena 排名</td><td>#8（Artificial Analysis T2I Arena，2026-05-05）</td><td>开源权重模型首位</td><td>[1][3]</td></tr>
+</table>
+
+<h3>4.2 加速效果</h3>
+<table>
+  <tr><th>加速手段</th><th>前 → 后</th><th>加速比</th><th>适用</th><th>来源</th></tr>
+  <tr><td>DMD + 对抗蒸馏（官方 Dev）</td><td>full 50 步 × CFG2 → Dev 28 步 × 1 前向</td><td>总前向 ≈3.6× 削减<span class="tag tag-est">推算</span></td><td>低延迟部署</td><td>[1][2]</td></tr>
+  <tr><td>条件视觉嵌入缓存</td><td>IP/编辑每步重跑视觉塔 → 首步缓存复用</td><td>视觉塔前向省去（官方加速项）</td><td>多参考图任务</td><td>[2]</td></tr>
+  <tr><td>FlashAttention（两趟）</td><td>4D 掩码路径 → FA2/FA3 kernel</td><td>O(S²) 显存消除、加速注意力</td><td>全任务（默认开启）</td><td>[2]</td></tr>
+</table>
+
+<!-- ==================== §5 ==================== -->
+<h2 class="sec" id="sec5">5. 参考文献</h2>
+
+<h3>官方资料</h3>
+<ol class="refs">
+  <li id="ref1">HiDream.ai. <em>HiDream-O1-Image: A Natively Unified Image Generative Foundation Model with Pixel-level Unified Transformer</em>. arXiv:2605.11061（技术报告，仓库内 assets/HiDream-O1-Image.pdf）· <a href="https://arxiv.org/pdf/2605.11061v1">https://arxiv.org/pdf/2605.11061v1</a></li>
+  <li id="ref2">HiDream-O1-Image 开源仓库（本文分析对象，commit 2c2d29f）· <a href="https://github.com/HiDream-ai/HiDream-O1-Image">https://github.com/HiDream-ai/HiDream-O1-Image</a></li>
+  <li id="ref3">Hugging Face 模型卡：HiDream-O1-Image / HiDream-O1-Image-Dev / Prompt-Refine · <a href="https://huggingface.co/HiDream-ai/HiDream-O1-Image">https://huggingface.co/HiDream-ai/HiDream-O1-Image</a></li>
+  <li id="ref4">仓库 README.md（安装、用法、Web Demo、环境变量说明）· <a href="https://github.com/HiDream-ai/HiDream-O1-Image/blob/main/README.md">README.md</a></li>
+  <li id="ref5">华为技术有限公司. <em>2026 年 Atlas 650E 服务器技术白皮书</em>（Ascend 950DT 规格：HF32 243 TFLOPs 含 Cube 216.3 + Vector 27、FP16 486 TFLOPs、片上内存 96 GB @ 4.0 TB/s）；Ascend 950PR 规格（FP8 1 PFLOPS / FP4 2 PFLOPS、128 GB @ 1.6 TB/s、灵衢 2.0）见昇腾官方发布与华为中国合作伙伴大会 2026 报道。转载：<a href="https://www.sgpjbg.com/labelsyh/ascend950dtnpusuanli.html">三个皮匠报告</a>；官方页：<a href="https://www.hiascend.com/hardware/processor">昇腾 NPU 处理器</a>；950PR 报道：<a href="https://m.mydrivers.com/newsview/1110886.html">快科技</a></li>
+</ol>
+
+<h3>底层技术论文</h3>
+<ol class="refs" start="6">
+  <li id="ref6">Peebles, W. &amp; Xie, S. <em>Scalable Diffusion Models with Transformers (DiT)</em>. ICCV 2023.</li>
+  <li id="ref7">Lipman, Y. et al. <em>Flow Matching for Generative Modeling</em>. ICLR 2023.</li>
+  <li id="ref8">Yin, T. et al. <em>One-Step Diffusion with Distribution Matching Distillation (DMD)</em>. CVPR 2024.</li>
+  <li id="ref9">Zhao, W. et al. <em>UniPC: A Unified Predictor-Corrector Framework for Fast Sampling of Diffusion Models</em>. NeurIPS 2023.</li>
+  <li id="ref10">Dao, T. et al. <em>FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</em>. NeurIPS 2022.</li>
+  <li id="ref11">Su, J. et al. <em>RoFormer: Enhanced Transformer with Rotary Position Embedding</em>. Neurocomputing 2024.</li>
+  <li id="ref12">Qwen Team. <em>Qwen3-VL: A Multimodal Model Family for Agentic AI</em>（骨干初始化来源）. 2025.</li>
+</ol>
+
+<h3>开源组件与文档</h3>
+<ol class="refs" start="13">
+  <li id="ref13">Hugging Face Diffusers 调度器文档（FlowMatchEulerDiscreteScheduler、UniPC）· <a href="https://huggingface.co/docs/diffusers">https://huggingface.co/docs/diffusers</a></li>
+  <li id="ref14">Hugging Face Transformers Qwen3-VL 文档（Qwen3VLConfig / Qwen3VLTextRotaryEmbedding 等来源）· <a href="https://huggingface.co/docs/transformers">https://huggingface.co/docs/transformers</a></li>
+</ol>
+
+<p style="color:var(--muted);font-size:12.5px;margin-top:30px;">
+报告依据仓库代码逐文件阅读 + 官方技术报告（assets/HiDream-O1-Image.pdf）生成；配置数值以发布 checkpoint 的 config.json 为准。
+</p>
+
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    securityLevel: 'loose',
+    htmlLabels: true,
+    theme: 'default',
+    flowchart: { useMaxWidth: true, htmlLabels: true }
+  });
+</script>
+</body>
+</html>

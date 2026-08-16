@@ -396,6 +396,19 @@ flowchart TD
 </table>
 <p>注意力占单块 ≈ 3.22e11 / 1.48e12 ≈ 22%，FFN 占 ≈ 52%，投影占 ≈ 26%。几何强度（GEMM 权重复用）≈ 2S/2 字节 ≈ 4096 FLOPs/byte，远高于 H100 机器平衡（≈295）→ <b>计算受限</b>；优化应聚焦 FLOPs 削减（FP8、步蒸馏、SP 压缩每卡 S²）。</p>
 
+<h4 id="ascend-950pr">昇腾 950PR 性能预估</h4>
+<p>按昇腾 950PR 规格评估（华为官方发布：FP16 总算力 ≈500 TFLOPs，cube ≈445 / vector ≈55 TFLOPs，cube:vector ≈ 8:1，128 GB @ 1.6 TB/s）。</p>
+<table>
+  <tr><th>单前向（B=1，L=4096，T=1024，C=3072，ffn=12288，S=5120，60 块，F≈8.9e13）</th><th>耗时</th></tr>
+  <tr><td>T_cube（算力受限）</td><td>≈200 ms</td></tr>
+  <tr><td>T_vec（带宽，M_vec≈45 GB）</td><td>≈28.3 ms（≈12%）</td></tr>
+  <tr><td>未融合串行</td><td>≈228 ms</td></tr>
+  <tr><td>融合充分掩盖</td><td>≈200 ms</td></tr>
+  <tr><td>融合加速比</td><td>≈1.14×</td></tr>
+  <tr><td>完整生成（未融合 → 融合）</td><td>≈22.8 s → ≈20.0 s</td></tr>
+</table>
+<div class="note">理论耗时口径：不含 kernel 启动、调度器、IO 等，实际部署通常为理论的 1.2–1.5×；950PR 带宽 1.6 TB/s 下 vector 带宽占比约 12%，算子融合收益约 1.14×（带宽越低融合收益越大）。</div>
+
 <h3>3.2 多卡并行</h3>
 <p>vllm-omni 为 Qwen-Image 提供<b>官方</b>的 TP / SP（Ulysses & Ring）/ CFG-Parallel / HSDP（FSDP2）支持<sup><a href="#ref12">[12]</a></sup><sup><a href="#ref13">[13]</a></sup>。通信量理论估算（bf16，c=2，R=rank 数，C=3072，S=5120）：</p>
 <table>

@@ -441,6 +441,19 @@ flowchart TD
 <p>注意力 O(S²)（QKᵀV）约占每层 57%，投影 16%，MoE 27%——长序列下注意力为主导算子。480p 编辑（S=8702）时每层 ≈2.68e12（注意力 QKᵀV 35%、投影 25%、MoE 41%）：分辨率越低 MoE 占比越高。编辑每步 3 个前向（cond/context/uncond）× batch 双流 2 → 每步 ≈4.8e14，30 步 ≈14.5 EFLOPs。</p>
 <p><b>计算强度</b>：GEMM 权重复用强度 ≈ 2S FLOPs/byte（bf16）。S=21632 → ≈4.3e4 FLOPs/byte；S=8702 → ≈1.7e4 FLOPs/byte，均远超机器平衡点（H100 ≈295、RTX 4090 ≈165）→ <b>compute-bound</b>。优化应聚焦降 FLOPs：MoE 稀疏激活（仅 12% 参数）、高压缩 VAE 减 token、步蒸馏、序列并行压每卡 S²。</p>
 
+<h4 id="ascend-950pr">昇腾 950PR 性能预估</h4>
+<p>按昇腾 950PR 规格评估（华为官方发布：FP16 总算力 ≈500 TFLOPs，cube ≈445 / vector ≈55 TFLOPs，cube:vector ≈ 8:1，128 GB @ 1.6 TB/s）。</p>
+<table>
+  <tr><th>单前向（720p T2V，S=21632，C=3072，30 层，ffn_eff=10240）</th><th>耗时</th></tr>
+  <tr><td>T_cube（算力受限）</td><td>≈681 ms</td></tr>
+  <tr><td>T_vec（带宽，M_vec≈87.7 GB）</td><td>≈55 ms（≈7.5%）</td></tr>
+  <tr><td>未融合串行</td><td>≈736 ms</td></tr>
+  <tr><td>融合充分掩盖</td><td>≈681 ms</td></tr>
+  <tr><td>融合加速比</td><td>≈1.08×</td></tr>
+  <tr><td>完整生成（未融合 → 融合）</td><td>≈73.6 s → ≈68.1 s</td></tr>
+</table>
+<div class="note">理论耗时口径：不含 kernel 启动、调度器、IO 等，实际部署通常为理论的 1.2–1.5×；950PR 带宽 1.6 TB/s 下 vector 带宽占比约 7.5%，算子融合收益约 1.08×（带宽越低融合收益越大）。</div>
+
 <h3>3.2 多卡并行</h3>
 <p>官方训练/推理均面向 8 卡（xPU/Ascend）混合并行<sup><a href="#ref1">[1]</a></sup>。通信量估算（P=25B，bf16 c=2B，R=8 卡）：</p>
 <table>

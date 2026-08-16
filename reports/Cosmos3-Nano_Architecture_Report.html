@@ -489,6 +489,19 @@ flowchart TD
 </table>
 <p class="note">每前向（36 层）≈ 1.8 PFLOPs；一次 35 步 + CFG×2（guidance 6.0）≈ 70 次前向 ≈ 0.12 EFLOPs（UND 文本塔 T=512，单次 <0.01 PFLOPs，可忽略）。<strong>计算强度</strong>：GEMM 权重复用 ≈ 2S FLOPs/byte（bf16）≈ 8.8e4，远超 H100 类机器平衡（~295）→ 判定为<strong>计算受限</strong>，优化重点在降 FLOPs（FP8、序列并行缩小每 rank 的 S² 注意力、步蒸馏），而非带宽。</p>
 
+<h4 id="ascend-950pr">昇腾 950PR 性能预估</h4>
+<p>按昇腾 950PR 规格评估（华为官方发布：FP16 总算力 ≈500 TFLOPs，cube ≈445 / vector ≈55 TFLOPs，cube:vector ≈ 8:1，128 GB @ 1.6 TB/s）。</p>
+<table>
+  <tr><th>单前向（T2V 720p/189f，S=44160，L=36，C=4096，ffn=12288，bf16）</th><th>耗时</th></tr>
+  <tr><td>T_cube（算力受限）</td><td>≈4045 ms</td></tr>
+  <tr><td>T_vec（带宽，M_vec≈273 GB）</td><td>≈171 ms（≈4%）</td></tr>
+  <tr><td>未融合串行</td><td>≈4216 ms</td></tr>
+  <tr><td>融合充分掩盖</td><td>≈4045 ms</td></tr>
+  <tr><td>融合加速比</td><td>≈1.04×</td></tr>
+  <tr><td>完整生成（未融合 → 融合）</td><td>≈295 s → ≈283 s</td></tr>
+</table>
+<div class="note">理论耗时口径：不含 kernel 启动、调度器、IO 等，实际部署通常为理论的 1.2–1.5×；950PR 带宽 1.6 TB/s 下 vector 带宽占比约 4%，算子融合收益约 1.04×（带宽越低融合收益越大）。</div>
+
 <h3 id="sec3-2">3.2 多卡并行</h3>
 <ul>
   <li><strong>序列并行（Ulysses）</strong>：GEN 塔经 <code>_sp_plan</code> 在 gen_sp_prepare 处按 seq 维切分（hidden 与 RoPE 一起切），gen_sp_gather 回收；框架 Attention 做 head↔序列 all-to-all。UND K/V 每 rank 复制、经 joint_key/value 注入，SP 路径用零长度 joint_query 满足 Ulysses 契约。GEN 序列总长须能被 ulysses_degree 整除（含音频时对音频帧补齐）<sup><a href="#ref6">[6]</a></sup>。</li>

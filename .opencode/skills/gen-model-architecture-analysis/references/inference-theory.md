@@ -159,3 +159,55 @@ DiT S=4097): per DiT layer ≈2.7e12 (MoE 专家+共享 ≈69%, 投影 ≈20%, �
 → 32 层 ≈8.6e13/前向 → 50 步×CFG2 ≈8.6 PFLOPs. AR ≈ 512×(32×~5.9e8 + 1.09e9
 lm_head) ≈1.0e13 (0.01 PFLOPs) → **DiT 占绝对主导（≈860×）**。AR decode 每步 Q=1 时
 其 GEMM 强度 ≈2C/字节，但 lm_head（V 大）是单步最大 GEMM。
+
+## 4. 设备规格速查：Ascend 950DT（Atlas 650E）与理论耗时评估模板
+
+来源：华为《2026 年 Atlas 650E 服务器技术白皮书》（转载：
+<https://www.sgpjbg.com/labelsyh/ascend950dtnpusuanli.html>）。用于 §3.1 计算强度章节
+的「设备理论耗时评估」——将模型的 cube/vector FLOPs 与访存量代入设备规格求耗时。
+
+### 4.1 设备规格（Ascend 950 系列）
+
+| 参数 | Ascend 950DT | Ascend 950PR |
+|---|---|---|
+| cube FP16 算力 | ≈432.6 TFLOPs | ≈445 TFLOPs（官方 FP8 1 PFLOPS 反推 ÷2） |
+| vector FP16 算力 | ≈54 TFLOPs | ≈55 TFLOPs（同架构 cube:vec ≈ 8:1 假设） |
+| 内存 / 带宽 | 96 GB / **4.0 TB/s**（84 GB 配置 3.5 TB/s） | 128 GB / **1.6 TB/s** |
+| 互联 | 框内 FullMesh 784 GB/s 双向（7×112 GB/s） | 灵衢 2.0，最大 2 TB/s 双向 |
+| 定位 | 训练/通用推理（Atlas 650E 整机 8 颗共 768 GB / 32 TB/s / FP16 3.888 PFLOPs） | LLM Prefill/推荐（Atlas 350，FP4 2 PFLOPS） |
+
+白皮书确认 950DT HF32 拆分 **Cube 216.3 + Vector 27**（比例 ≈8:1）；FP16 486 TFLOPs
+按同比例外推。950PR 官方数据：FP8 1 PFLOPS / FP4 2 PFLOPS、128 GB / 1.6 TB/s、互联
+2 TB/s（来源：华为中国合作伙伴大会 2026 报道，<https://m.mydrivers.com/newsview/1110886.html>）。
+
+### 4.2 理论耗时评估模板（模型侧输入来自 §2 FLOPs 核算 + vector 访存核算）
+
+```
+T_cube        = FLOPs_cube / P_cube            # 算力受限（主项）
+T_vec(算力)   = FLOPs_vec / P_vec              # 通常 <0.3% of T_cube（cube:vec≈8:1 时）
+T_vec(带宽)   = M_vec / B                      # M_vec = Σ(读遍数+写遍数)×元素数×2B(bf16)
+未融合串行     ≈ T_cube + T_vec(带宽)           # 若 cube/vector kernel 无重叠
+融合充分掩盖   ≈ T_cube                          # vector 折叠进 GEMM epilogue/FA prologue
+完整生成       = 单前向 × 步数 × CFG_mult
+```
+
+HiDream-O1-Image 实例（2048²，S=4198，FLOPs_cube=6.2e13、FLOPs_vec=1.7e10、M_vec≈34 GB）：
+
+| 芯片 | T_cube | T_vec(带宽) | 未融合 | 融合 | 融合加速 | full 生成（100 前向） |
+|---|---|---|---|---|---|---|
+| 950DT（4 TB/s） | ≈143 ms | ≈8.5 ms（6%） | ≈152 ms | ≈143 ms | ≈1.06× | 15.2 → 14.3 s |
+| 950PR（1.6 TB/s） | ≈139 ms | ≈21 ms（15%） | ≈160 ms | ≈139 ms | ≈1.15× | 16.0 → 13.9 s |
+
+Dev 生成（28 前向）：950DT 4.3→4.0 s；950PR 4.5→3.9 s。显存 ≈17 GB，两芯片均单卡驻留。
+
+### 4.3 注意
+
+- 白皮书/官方算力为「稳定提供的峰值稠密算力」（实测误差 ≈1%）；报告 §4 不要与
+  per-GPU TFLOPS 算力比表混淆——本节是§3.1 理论耗时评估，§4 仍只放实测性能数据。
+- **带宽-融合收益关系**：950DT（4 TB/s）vector 带宽占比 ≈6% → 融合收益 ≈1.06×；
+  950PR（1.6 TB/s）占比 ≈15% → 收益 ≈1.15×；H100（3.35 TB/s）≈17% → ≈1.17×。
+  带宽越高融合收益越小；算力相近时高带宽芯片融合后总耗时更优。
+- 理论耗时不含 kernel 启动、调度器、tokenizer/IO、条件任务首步视觉编码，实际部署
+  通常为理论的 1.2–1.5×。
+- 950PR 的 FP16 cube/vector 拆分是按 FP8 反推 + 同架构 8:1 假设，非白皮书直接确认；
+  若拿到 950PR 白皮书可替换为确认值。

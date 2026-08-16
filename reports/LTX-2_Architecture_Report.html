@@ -530,6 +530,19 @@ flowchart TD
 <p>单次前向（48 层双流）≈ 48 × (2.44e13 + 0.87e12) ≈ <strong>1.2 PFLOPs</strong>。注意力占比：视频流自注意力 QKᵀ·V 占单层 ≈42%（9.90/24.37e12），FFN ≈27%，投影 ≈31%——因 S 中等（24576）不如长序列模型那样被 O(S²) 主导。Stage 1（S=6144）≈ 0.2 PFLOPs（Stage 2 的 ≈1/6，注意力按 S² 下降更快）；论文 720p 官方基准分辨率更小，约 0.7 PFLOPs/前向。</p>
 <p><strong>算术强度与 Roofline：</strong>GEMM 权重复用强度 ≈ 2S/字节 = 2×24576/2 ≈ 2.5e4 FLOPs/B，远超机器平衡点（H100 ≈ 989 TFLOPs/3.35 TB/s ≈ 295；RTX 4090 ≈ 165）<sup><a href="#ref21">[21]</a></sup><sup><a href="#ref22">[22]</a></sup>，故主干为<strong>算力受限（compute-bound）</strong> → 优化重点是减 FLOPs（fp8、步数蒸馏、序列并行降每卡 S² 注意力）；norm/调制/RoPE 等向量链则是带宽受限。该结论是 §3.2–§3.7 各手段选型的前提。</p>
 
+<h4 id="ascend-950pr">昇腾 950PR 性能预估</h4>
+<p>按昇腾 950PR 规格评估（华为官方发布：FP16 总算力 ≈500 TFLOPs，cube ≈445 / vector ≈55 TFLOPs，cube:vector ≈ 8:1，128 GB @ 1.6 TB/s）。以 §3.1 主算例（Stage 2，batch=1：视频 S=24576、C=4096、ffn=16384，音频 S_a=126、C_a=2048、ffn_a=8192，L=48）F≈1.2 PFLOPs/前向 估算；完整生成按 dev 30 步（LTX-2.3）× modality-CFG 四路（cond/uncond/perturbed/modality 合并 batched 前向，§3.8）＝120 次前向，仅按主算例 Stage 2 口径（不含 Stage 1 ≈0.2 PFLOPs/前向 及 VAE/vocoder 开销）：</p>
+<table>
+  <tr><th>单前向（Stage 2 主算例）</th><th>耗时</th></tr>
+  <tr><td>T_cube（算力受限）</td><td>≈2700 ms（≈2.70 s）</td></tr>
+  <tr><td>T_vec（带宽，M_vec≈232 GB）</td><td>≈145 ms（≈5.4%）</td></tr>
+  <tr><td>未融合串行</td><td>≈2840 ms</td></tr>
+  <tr><td>融合充分掩盖</td><td>≈2700 ms</td></tr>
+  <tr><td>融合加速比</td><td>≈1.05×</td></tr>
+  <tr><td>完整生成（未融合 → 融合）</td><td>≈341 s → ≈324 s</td></tr>
+</table>
+<div class="note">理论耗时口径：不含 kernel 启动、调度器、IO 等，实际部署通常为理论的 1.2–1.5×；950PR 带宽 1.6 TB/s 下 vector 带宽占比约 5.4%，算子融合收益约 1.05×（带宽越低融合收益越大）。950PR 128 GB 内存可容纳 19B/22B bf16 权重（38–44 GB，§3.4）+ 激活，无需 offload；单前向 ≈1.2 PFLOPs 与论文 H100 基准（720p 121 帧 0.7 PFLOPs ≈ 1.22 s/步，§4.1）同口径可比。</div>
+
 <h3>3.2 多卡并行（官方：序列并行 SP + Tiled 数据并行 TDP + 多卡 Gemma + 分布式 VAE）</h3>
 <p>ltx-pipelines 提供 <code>*_mgpu.py</code> 与多卡控制器（torch elastic spawn 一进程一 GPU）。各策略机制与通信量（每前向、R 卡、bf16）<sup><a href="#ref2">[2]</a></sup>：</p>
 <table>
