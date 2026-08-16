@@ -185,20 +185,43 @@ lm_head) ≈1.0e13 (0.01 PFLOPs) → **DiT 占绝对主导（≈860×）**。AR 
 ```
 T_cube        = FLOPs_cube / P_cube            # 算力受限（主项）
 T_vec(算力)   = FLOPs_vec / P_vec              # 通常 <0.3% of T_cube（cube:vec≈8:1 时）
-T_vec(带宽)   = M_vec / B                      # M_vec = Σ(读遍数+写遍数)×元素数×2B(bf16)
+T_vec(带宽)   = M_vec / B × (1/η_bw)           # η_bw 有效带宽系数（0.7–0.9，峰值不可达）
 未融合串行     ≈ T_cube + T_vec(带宽)           # 若 cube/vector kernel 无重叠
 融合充分掩盖   ≈ T_cube                          # vector 折叠进 GEMM epilogue/FA prologue
 完整生成       = 单前向 × 步数 × CFG_mult
 ```
 
-HiDream-O1-Image 实例（2048²，S=4198，FLOPs_cube=6.2e13、FLOPs_vec=1.7e10、M_vec≈34 GB）：
+**M_vec 必须按算子明细核算**（粗模板 `(4·S·C + S·ffn)×3×2B` 仅是无定制调制模型的**下限**，
+会显著低估——MiniMax_H3 实例低估约 2.4×）。逐算子累计（每层，遍数=读+写）：
+
+| vector 算子（按模型实际清单） | 访问遍数 | 元素量 |
+|---|---|---|
+| RMSNorm ×2（attn 前 / MLP 前） | 3（统计读+归一化读+写） | 2·S·C |
+| **AdaLN 调制**（含**模态专属**：3 模态 × 6 通道 scale/shift/gate，按 token 索引） | 每调制 2（读+写）；6 调制 | ≈12·S·C（+索引 gather） |
+| q_norm / k_norm（head_dim 维） | 3 | S·C·(1+1/4)（GQA） |
+| mRoPE / MM-RoPE（q、k 旋转） | 4 | S·C·(1+1/4) |
+| **SwiGLU gate×up 逐元素乘**（fc1 合并输出 [S,2·ffn]） | fc1 写 2 + 乘读 2 写 1 + fc2 读 1 | ≈6·S·ffn（含 SiLU） |
+| 门控残差 / 残差 add ×2 | 3（读 2 写 1） | 2·S·C |
+| MoE（若存在）：router/gate、top-k、专家 combine | 按实现 | 专家数相关 |
+
+每层参考合计 ≈ **32.75·S·C + 6·S·ffn 元素**（dense+AdaLN 调制模型）；`M_vec = 每层 × L × 2B`。
+
+HiDream-O1-Image 实例（2048²，S=4198，FLOPs_cube=6.2e13、FLOPs_vec=1.7e10、M_vec≈52 GB
+——SwiGLU gate×up 计入后由 34 GB 上修，约 3×权重）：
 
 | 芯片 | T_cube | T_vec(带宽) | 未融合 | 融合 | 融合加速 | full 生成（100 前向） |
 |---|---|---|---|---|---|---|
-| 950DT（4 TB/s） | ≈143 ms | ≈8.5 ms（6%） | ≈152 ms | ≈143 ms | ≈1.06× | 15.2 → 14.3 s |
-| 950PR（1.6 TB/s） | ≈139 ms | ≈21 ms（15%） | ≈160 ms | ≈139 ms | ≈1.15× | 16.0 → 13.9 s |
+| 950DT（4 TB/s） | ≈143 ms | ≈13 ms（9%） | ≈156 ms | ≈143 ms | ≈1.09× | 15.6 → 14.3 s |
+| 950PR（1.6 TB/s） | ≈139 ms | ≈32.5 ms（23%） | ≈171.5 ms | ≈139 ms | ≈1.23× | 17.2 → 13.9 s |
 
-Dev 生成（28 前向）：950DT 4.3→4.0 s；950PR 4.5→3.9 s。显存 ≈17 GB，两芯片均单卡驻留。
+Dev 生成（28 前向）：950DT 4.4→4.0 s；950PR 4.8→3.9 s。显存 ≈17 GB，两芯片均单卡驻留。
+
+**MiniMax_H3 实例（T2VA，S=63448、C=5376、ffn=14336、L=50，FLOPs_cube=8.22e15）**：
+每层 32.75·S·C + 6·S·ffn ≈1.66e10 元素 → M_vec ≈1.66 TB；T_cube ≈18.5 s；T_vec(带宽)
+≈1.04 s（η=1.0，≈5.6%）/ ≈1.3 s（η=0.8，≈7%）；未融合 ≈19.5–19.8 s；融合 ≈18.5 s；
+融合加速 ≈1.06×–1.07×。粗模板（≈682 GB）低估 2.4×——低估来源：模态专属 AdaLN 18 通道
+调制（≈410 GB）与 SwiGLU gate×up（≈180 GB）完全未计入、注意力支路逐元素算子（RMSNorm+
+AdaLN+q/k norm+mRoPE+gate+残差 ≈21·S·C vs 模板 4·S·C）严重偏低、有效带宽 < 峰值。
 
 ### 4.3 注意
 

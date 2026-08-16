@@ -398,12 +398,12 @@ cube : vector 的 <strong>FLOPs 比 ≈ 3.6e3 : 1</strong>（vector 仅占 ≈0.
   <tr><td>RMSNorm ×2（attn 前 / MLP 前，[S,C]）</td><td>3（统计读 + 归一化读 + 写）</td><td>2×1.72e7</td><td>2.06e8</td></tr>
   <tr><td>q_norm / k_norm（head_dim 维，[S,C+C/4]）</td><td>3</td><td>2.15e7</td><td>1.29e8</td></tr>
   <tr><td>mRoPE（q、k 旋转）</td><td>4（读 q、k + 写 q_rot、k_rot）</td><td>2.15e7</td><td>1.72e8</td></tr>
-  <tr><td>SiLU（up 输出，[S,ffn]）</td><td>2（读+写）</td><td>6.02e7</td><td>2.41e8</td></tr>
+  <tr><td>SwiGLU gate×up（fc1 双输出写 + SiLU·乘 + fc2 读，[S,ffn]）</td><td>6（fc1 写 gate/up 2 + 乘读 2 写 1 + fc2 读 1）</td><td>6.02e7</td><td>7.22e8</td></tr>
   <tr><td>残差 add ×2</td><td>3（读 2 输入 + 写 1 输出）</td><td>2×1.72e7</td><td>2.06e8</td></tr>
-  <tr><td><strong>每层合计</strong></td><td colspan="2">—</td><td><strong>≈9.5e8 B（0.95 GB）</strong></td></tr>
+  <tr><td><strong>每层合计</strong></td><td colspan="2">—</td><td><strong>≈1.44e9 B（1.44 GB）</strong></td></tr>
 </table>
 <p>
-<strong>每前向 M_vec = 36 层 × 0.95 GB ≈ 3.4e10 B（34 GB）</strong>——超过 8B 权重本身的 16.8 GB，是算子融合最主要的动机。耗时 <code>T_vec(bw) = M_vec / B</code>（B 为设备标称 HBM 带宽，与 cube 共享总线；<span class="tag tag-est">保守上界</span>：未计 L2 缓存命中，实际可更低）。
+<strong>每前向 M_vec = 36 层 × 1.44 GB ≈ 5.2e10 B（52 GB）</strong>——约为 8B 权重本身（16.8 GB）的 3 倍，是算子融合最主要的动机。耗时 <code>T_vec(bw) = M_vec / B</code>（B 为设备标称 HBM 带宽，与 cube 共享总线；<span class="tag tag-est">保守上界</span>：未计 L2 缓存命中，实际可更低）。
 </p>
 <p>
 <strong>设备假设</strong>：cube 峰值算力 P_cube 是 vector 峰值算力 P_vec 的 <strong>8 倍</strong>（P_cube : P_vec = <strong>8 : 1</strong>，如昇腾 AI Core 类典型配置）。归一化 P_cube = 8、P_vec = 1（等价于 P_cube = 1、P_vec = 1/8）。
@@ -412,19 +412,19 @@ cube : vector 的 <strong>FLOPs 比 ≈ 3.6e3 : 1</strong>（vector 仅占 ≈0.
   <tr><th>模型</th><th>公式</th><th>耗时（相对 T_cube=1）</th><th>结论</th></tr>
   <tr><td>充分使用算力（忽略访存）</td><td>T_vec/T_cube = (FLOPs_vec/FLOPs_cube)×(P_cube/P_vec)</td><td>(1.7e10/6.2e13)×8 ≈ 2.2e-3 ≈ <strong>0.22%</strong></td><td>耗时比例 T_cube : T_vec ≈ 1 : 2.2e-3；vector 纯计算耗时可忽略，瓶颈在 cube</td></tr>
   <tr><td>充分使用算力 + 串行执行</td><td>T = T_cube + T_vec = T_cube×(1+0.0022)</td><td>≈ 1.0022 × T_cube</td><td>串行代价 &lt;0.3%，可忽略</td></tr>
-  <tr><td>带宽修正（真实瓶颈）</td><td>通用公式：T_vec_bw/T_cube = (M_vec/B) ÷ (FLOPs_cube/P_cube)；M_vec ≈ 3.4e10 B（34 GB，见上方核算表）</td><td>H100 类（P_cube≈1e15 FLOPs/s、HBM 3.35 TB/s）：10 ms / 62 ms ≈ <strong>17%</strong>；昇腾 910B 类（P_cube≈3.76e14、HBM≈0.8 TB/s）：43 ms / 165 ms ≈ <strong>26%</strong></td><td>vector 实际耗时由 HBM 带宽主导，不可忽略；带宽越高占比越低（∝1/B）</td></tr>
+  <tr><td>带宽修正（真实瓶颈）</td><td>通用公式：T_vec_bw/T_cube = (M_vec/B) ÷ (FLOPs_cube/P_cube)；M_vec ≈ 5.2e10 B（52 GB，见上方核算表）</td><td>H100 类（P_cube≈1e15 FLOPs/s、HBM 3.35 TB/s）：15.5 ms / 62 ms ≈ <strong>25%</strong>；昇腾 910B 类（P_cube≈3.76e14、HBM≈0.8 TB/s）：65 ms / 165 ms ≈ <strong>39%</strong></td><td>vector 实际耗时由 HBM 带宽主导，不可忽略；带宽越高占比越低（∝1/B）</td></tr>
 </table>
 <p>
 <strong>融合算子充分掩盖下的耗时</strong>：把 §3.7 的融合建议全部落实（QKV 合并单 GEMM、Linear+SiLU epilogue、残差+norm 链式融合、mRoPE 融入 FA prologue），vector 逐元素运算折叠进 GEMM epilogue / FA 内核、与主矩阵计算流水重叠，其独立 HBM 往返与 kernel 启动被完全掩盖：
 </p>
 <table>
   <tr><th>方案</th><th>耗时/前向（H100 类归一化）</th><th>说明</th></tr>
-  <tr><td>未融合（独立 vector kernel 串行）</td><td>T_cube + T_vec(bw)：H100 类 ≈ 62 + 10 = <strong>72 ms</strong>；昇腾类 ≈ 165 + 43 = <strong>208 ms</strong></td><td>另含 ~540 次 vector kernel 启动（36 层 × ~15 个）≈ 2–3 ms</td></tr>
-  <tr><td>融合充分掩盖</td><td>≈ <strong>T_cube</strong>：H100 类 62 ms / 昇腾类 165 ms（1.00）</td><td>vector 计算+访存在 epilogue/FA 内被掩盖，34 GB HBM 流量消除</td></tr>
-  <tr><td>加速比</td><td colspan="2"><strong>≈1.17×</strong>（H100 类：72 → 62 ms）；昇腾类 ≈<strong>1.26×</strong>（208 → 165 ms）；full 生成（100 前向）省 ≈1.0 s/图（H100 类）；另省去 ~540 次内核启动</td></tr>
+  <tr><td>未融合（独立 vector kernel 串行）</td><td>T_cube + T_vec(bw)：H100 类 ≈ 62 + 15.5 = <strong>78 ms</strong>；昇腾类 ≈ 165 + 65 = <strong>230 ms</strong></td><td>另含 ~540 次 vector kernel 启动（36 层 × ~15 个）≈ 2–3 ms</td></tr>
+  <tr><td>融合充分掩盖</td><td>≈ <strong>T_cube</strong>：H100 类 62 ms / 昇腾类 165 ms（1.00）</td><td>vector 计算+访存在 epilogue/FA 内被掩盖，52 GB HBM 流量消除</td></tr>
+  <tr><td>加速比</td><td colspan="2"><strong>≈1.26×</strong>（H100 类：78 → 62 ms）；昇腾类 ≈<strong>1.39×</strong>（230 → 165 ms）；full 生成（100 前向）省 ≈1.6 s/图（H100 类）；另省去 ~540 次内核启动</td></tr>
 </table>
 <div class="note">
-关键结论：在 <strong>cube 算力 = 8×vector 算力</strong> 的设备上，<strong>「充分使用算力」时 vector 计算耗时仅占 cube 的 ≈0.22%</strong>（耗时比例 T_cube : T_vec ≈ 1 : 2.2e-3，串行总耗时 ≈1.0022×T_cube），即 vector 瓶颈不是算力而是访存（按访存核算 M_vec≈34 GB/前向 + HBM 带宽模型，占 17%–26%，取决于带宽）；因此融合算子的收益主要来自<strong>消除 vector 的 34 GB HBM 往返与内核启动</strong>，而非削减其算力。融合充分掩盖后总耗时收敛到 T_cube（H100 类 ≈62 ms / 昇腾类 ≈165 ms 每前向），较未融合提速 ≈1.17×–1.26×。
+关键结论：在 <strong>cube 算力 = 8×vector 算力</strong> 的设备上，<strong>「充分使用算力」时 vector 计算耗时仅占 cube 的 ≈0.22%</strong>（耗时比例 T_cube : T_vec ≈ 1 : 2.2e-3，串行总耗时 ≈1.0022×T_cube），即 vector 瓶颈不是算力而是访存（按访存核算 M_vec≈52 GB/前向 + HBM 带宽模型，占 25%–39%，取决于带宽）；因此融合算子的收益主要来自<strong>消除 vector 的 52 GB HBM 往返与内核启动</strong>，而非削减其算力。融合充分掩盖后总耗时收敛到 T_cube（H100 类 ≈62 ms / 昇腾类 ≈165 ms 每前向），较未融合提速 ≈1.26×–1.39×。
 </div>
 
 <h4 id="sec3-1-2">3.1.2 昇腾 950 系列（950DT / 950PR）理论耗时评估</h4>
@@ -443,19 +443,19 @@ cube : vector 的 <strong>FLOPs 比 ≈ 3.6e3 : 1</strong>（vector 仅占 ≈0.
   <tr><th>单前向理论耗时（2048²，S=4198）</th><th>950DT</th><th>950PR</th></tr>
   <tr><td>T_cube（算力受限）</td><td>≈<strong>143 ms</strong></td><td>≈<strong>139 ms</strong></td></tr>
   <tr><td>T_vec（纯算力）</td><td>≈0.3 ms（0.2%）</td><td>≈0.3 ms（0.2%）</td></tr>
-  <tr><td>T_vec（带宽）</td><td>≈8.5 ms（≈6%）</td><td>≈<strong>21 ms（≈15%）</strong></td></tr>
-  <tr><td>未融合串行合计</td><td>≈152 ms（1.06）</td><td>≈160 ms（1.15）</td></tr>
+  <tr><td>T_vec（带宽，M_vec≈52 GB）</td><td>≈13 ms（≈9%）</td><td>≈<strong>32.5 ms（≈23%）</strong></td></tr>
+  <tr><td>未融合串行合计</td><td>≈156 ms（1.09）</td><td>≈171.5 ms（1.23）</td></tr>
   <tr><td>融合充分掩盖</td><td>≈143 ms（1.00）</td><td>≈139 ms（1.00）</td></tr>
 </table>
 <table>
   <tr><th>完整生成理论耗时</th><th>前向数</th><th>950DT 未融合 → 融合</th><th>950PR 未融合 → 融合</th></tr>
-  <tr><td>full · 2048²（50 步 × CFG2）</td><td>100</td><td>15.2 → <strong>14.3 s</strong></td><td>16.0 → <strong>13.9 s</strong></td></tr>
-  <tr><td>Dev · 2048²（28 步 × 1）</td><td>28</td><td>4.3 → <strong>4.0 s</strong></td><td>4.5 → <strong>3.9 s</strong></td></tr>
-  <tr><td>full · 1024²（S≈1126）</td><td>100</td><td>3.8 → <strong>3.6 s</strong></td><td>4.0 → <strong>3.5 s</strong></td></tr>
-  <tr><td>Dev · 1024²</td><td>28</td><td>1.1 → <strong>1.0 s</strong></td><td>1.1 → <strong>1.0 s</strong></td></tr>
+  <tr><td>full · 2048²（50 步 × CFG2）</td><td>100</td><td>15.6 → <strong>14.3 s</strong></td><td>17.2 → <strong>13.9 s</strong></td></tr>
+  <tr><td>Dev · 2048²（28 步 × 1）</td><td>28</td><td>4.4 → <strong>4.0 s</strong></td><td>4.8 → <strong>3.9 s</strong></td></tr>
+  <tr><td>full · 1024²（S≈1126）</td><td>100</td><td>3.9 → <strong>3.6 s</strong></td><td>4.3 → <strong>3.5 s</strong></td></tr>
+  <tr><td>Dev · 1024²</td><td>28</td><td>1.1 → <strong>1.0 s</strong></td><td>1.2 → <strong>1.0 s</strong></td></tr>
 </table>
 <div class="note">
-显存：权重 16.8 GB + 激活 &lt;1 GB ≈ <strong>17 GB</strong>，在 950DT（96 GB）与 950PR（128 GB）上均单卡完全驻留。纯计算理论耗时（不含 kernel 启动、调度器、IO、首步视觉编码），实际部署通常为理论的 1.2–1.5×。<strong>对比结论</strong>：950PR 带宽（1.6 TB/s）仅为 950DT（4.0 TB/s）的 40%，故同一模型在 950PR 上 vector 带宽占比 ≈15%（vs 950DT ≈6%），算子融合收益 ≈1.15×（vs 950DT ≈1.06×，接近 H100 类 1.17×）——再次印证<strong>带宽越低、融合收益越大</strong>；算力相近时，高带宽芯片（950DT）融合后总耗时更优（143 vs 139 ms 基本打平，但 950DT 未融合即 152 ms &lt; 950PR 融合 139 ms 的差距需融合弥补）。
+显存：权重 16.8 GB + 激活 &lt;1 GB ≈ <strong>17 GB</strong>，在 950DT（96 GB）与 950PR（128 GB）上均单卡完全驻留。纯计算理论耗时（不含 kernel 启动、调度器、IO、首步视觉编码），实际部署通常为理论的 1.2–1.5×。<strong>对比结论</strong>：950PR 带宽（1.6 TB/s）仅为 950DT（4.0 TB/s）的 40%，故同一模型在 950PR 上 vector 带宽占比 ≈23%（vs 950DT ≈9%），算子融合收益 ≈1.23×（vs 950DT ≈1.09×，接近 H100 类 1.26×）——再次印证<strong>带宽越低、融合收益越大</strong>；算力相近时，高带宽芯片（950DT）未融合即 156 ms，比 950PR 融合后的 139 ms 更差，融合对低带宽芯片的边际收益更大。
 </div>
 
 <h3 id="sec3-2">3.2 多卡并行</h3>
