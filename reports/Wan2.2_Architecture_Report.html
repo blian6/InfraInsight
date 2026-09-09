@@ -23,7 +23,6 @@
   .note { background:#fef7e0; border-left:4px solid #f9ab00; padding:.5rem .8rem; font-size:.88rem; margin:.8rem 0; }
   code { background:#f1f3f4; padding:0 .25em; border-radius:3px; font-size:.86em; }
   .mermaid { min-height: 50px; }
-  html.no-mermaid .mermaid { font-family: Consolas, monospace; font-size: 12px; white-space: pre; text-align: left; background: transparent; border: 0; }
 </style>
 </head>
 <body>
@@ -42,7 +41,7 @@
 <li><a href="#sec5">5. 参考文献</a></li>
 </ul>
 </div>
-<p class="note">本页架构图由页面同目录下的 <code>mermaid.min.js</code>（mermaid v11.4.1）本地渲染，无需联网；若未将 <code>mermaid.min.js</code> 与 HTML 放在同一目录，图形区将显示为源码文本。全部 shape / dtype 已与 <code>vllm-omni</code> 代码逐行核对；主示例为 <b>T2V-A14B @ 1280×720、81 帧、单请求（B=1）</b>，VAE 4×8×8、patch (1,2,2)。</p>
+<p class="note">本页架构图由 Mermaid v11（jsDelivr CDN，type=module 方式）渲染，需联网；CDN 不可达时图形区将显示为源码文本，正文与表格仍可读（与仓库内其它 <code>*_Architecture_Report.html</code> 采用同一方案）。全部 shape / dtype 已与 <code>vllm-omni</code> 代码逐行核对；主示例为 <b>T2V-A14B @ 1280×720、81 帧、单请求（B=1）</b>，VAE 4×8×8、patch (1,2,2)。</p>
 
 <h2 id="sec0">0. 模型介绍</h2>
 <p>Wan2.2 是阿里 Wan-AI 发布于 2025 年的开源视频生成大模型家族（T2V / I2V / TI2V / S2V / VACE 编辑等），以扩散 Transformer（DiT）为主干、flow-matching 训练<sup><a href="#r4">[4]</a></sup>。相对 Wan2.1 的关键变化：① 引入 <b>Diffusion-MoE</b>——沿去噪时间轴把去噪过程切为高噪声与低噪声两段，各由一个约 14B 的专家 DiT 处理（boundary=875/1000），每步只激活一个专家<sup><a href="#r1">[1]</a><a href="#r2">[2]</a></sup>；② 统一 UMT5-XXL 文本编码与视频原生因果 VAE（4×8×8 压缩），TI2V 变体采用更高压缩 VAE；③ 官方提供 DMD 少步蒸馏权重与多卡推理支持<sup><a href="#r1">[1]</a></sup>。本报告分析对象为 vLLM-Omni 中该模型的实现与推理路径。</p>
@@ -559,18 +558,14 @@ flowchart TD
 
 <p class="note">分析依据与免责：§0 线上能力信息来自官方模型卡/博客并标注；全部架构细节（模块、shape、dtype、并行/缓存/量化路径）以 <code>vllm-omni</code> 源码核实为准（代码路径行号已随文标注）。Wan2.1/2.2 官方文献中关于 3D-RoPE 频率切分等架构细节以官方技术资料为准，本报告深挖判定基于仓库内自定义 RoPE 模块（见 §2.3）。</p>
 
-<script src="mermaid.min.js"></script>
-<script>
-  if (window.mermaid) {
-    mermaid.initialize({
-      startOnLoad: true,
-      securityLevel: 'loose',
-      theme: 'default',
-      flowchart: { htmlLabels: true, curve: 'basis' }
-    });
-  } else {
-    document.documentElement.className = document.documentElement.className + ' no-mermaid';
-  }
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({
+    startOnLoad: true,
+    securityLevel: 'loose',
+    theme: 'default',
+    flowchart: { htmlLabels: true, curve: 'basis' }
+  });
 </script>
 
 </body>
