@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Wan2.2 架构分析报告（vLLM-Omni 实现）— Diffusion-MoE 双专家（总约 28B / 每步激活 14B）· dim 5120 / 40 层 / 40 头 · Wan VAE 4×8×8（TI2V 4×16×16）· 720P@24fps · 核心变化：时间轴扩散 MoE 双专家、flow-matching + 3D-RoPE、UMT5 文本条件、视频原生 VAE</title>
+<style>
+  body { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; margin: 2rem auto; max-width: 1180px; padding: 0 1.2rem; line-height: 1.7; color: #202124; }
+  h1 { font-size: 1.6rem; border-bottom: 2px solid #1668dc; padding-bottom: .3rem; }
+  h2 { font-size: 1.25rem; margin-top: 2.4rem; border-left: 5px solid #1668dc; padding-left: .6rem; }
+  h3 { font-size: 1.08rem; margin-top: 1.6rem; }
+  h4 { font-size: 1rem; margin-top: 1.2rem; }
+  .subtitle { color: #5f6368; font-size: .95rem; }
+  table { border-collapse: collapse; margin: .6rem 0 1.4rem; width: 100%; font-size: .86rem; }
+  th, td { border: 1px solid #dadce0; padding: .3rem .55rem; vertical-align: top; }
+  th { background: #f1f3f4; }
+  .spec-table th { background: #e8f0fe; }
+  .mermaid { background: #fafafa; border: 1px solid #e0e0e0; border-radius: 6px; margin: .6rem 0; overflow-x: auto; text-align: center; }
+  .diag-cap { font-size: .92rem; color: #0b2b52; margin: .2rem 0 .4rem; font-weight: 600; }
+  .code-path { font-size: .8rem; color: #188038; margin: .15rem 0 .3rem; font-family: Consolas, monospace; }
+  sup a { text-decoration: none; color: #1668dc; font-size: .75em; }
+  #toc { background:#f8f9fa; border:1px solid #dadce0; border-radius:6px; padding:.8rem 1.2rem; margin:1rem 0 2rem; }
+  #toc li { margin: .15rem 0; }
+  .note { background:#fef7e0; border-left:4px solid #f9ab00; padding:.5rem .8rem; font-size:.88rem; margin:.8rem 0; }
+  code { background:#f1f3f4; padding:0 .25em; border-radius:3px; font-size:.86em; }
+  .mermaid { min-height: 50px; }
+  html.no-mermaid .mermaid { font-family: Consolas, monospace; font-size: 12px; white-space: pre; text-align: left; background: transparent; border: 0; }
+</style>
+</head>
+<body>
+
+<h1>Wan2.2 架构分析报告 <span class="subtitle">（vLLM-Omni 内实现，<code>vllm_omni/diffusion/models/wan2_2</code>）</span></h1>
+<p class="subtitle">细节规格：Diffusion-MoE 双专家 DiT（高/低噪声专家各 40 层，dim 5120 = 40 头 × 128，ffn 13824，总参数约 28B / 每步激活约 14B）· UMT5-XXL 文本编码器（4096）· Wan 视频 VAE（z=16，时间 4× / 空间 8×8；TI2V-5B 变体空间 16×16）· 1280×720@24fps 81 帧示例 · flow-matching（UniPC/Euler，shift 5.0）+ CFG + 3D-RoPE。</p>
+<p class="subtitle">核心变化点（相对 Wan2.1）：沿去噪时间轴引入 <b>Diffusion-MoE</b>（t≥875 高噪声专家 / t&lt;875 低噪声专家，boundary_ratio 0.875）；同一 DiT 结构承载条件变体（T2V / I2V / TI2V / S2V / VACE / DMD 蒸馏）；服务侧支持 TP / USP(SP) / CFG 并行 / HSDP / PP / Cache-DiT / 量化 / LoRA 等推理加速（详见 §3–§4）。</p>
+
+<div id="toc"><b>目录</b>
+<ul>
+<li><a href="#sec0">0. 模型介绍</a></li>
+<li><a href="#sec1">1. 整体架构</a></li>
+<li><a href="#sec2">2. 关键模块</a></li>
+<li><a href="#sec3">3. 推理优化</a></li>
+<li><a href="#sec4">4. 性能与加速数据</a></li>
+<li><a href="#sec5">5. 参考文献</a></li>
+</ul>
+</div>
+<p class="note">本页架构图由页面同目录下的 <code>mermaid.min.js</code>（mermaid v11.4.1）本地渲染，无需联网；若未将 <code>mermaid.min.js</code> 与 HTML 放在同一目录，图形区将显示为源码文本。全部 shape / dtype 已与 <code>vllm-omni</code> 代码逐行核对；主示例为 <b>T2V-A14B @ 1280×720、81 帧、单请求（B=1）</b>，VAE 4×8×8、patch (1,2,2)。</p>
+
+<h2 id="sec0">0. 模型介绍</h2>
+<p>Wan2.2 是阿里 Wan-AI 发布于 2025 年的开源视频生成大模型家族（T2V / I2V / TI2V / S2V / VACE 编辑等），以扩散 Transformer（DiT）为主干、flow-matching 训练<sup><a href="#r4">[4]</a></sup>。相对 Wan2.1 的关键变化：① 引入 <b>Diffusion-MoE</b>——沿去噪时间轴把去噪过程切为高噪声与低噪声两段，各由一个约 14B 的专家 DiT 处理（boundary=875/1000），每步只激活一个专家<sup><a href="#r1">[1]</a><a href="#r2">[2]</a></sup>；② 统一 UMT5-XXL 文本编码与视频原生因果 VAE（4×8×8 压缩），TI2V 变体采用更高压缩 VAE；③ 官方提供 DMD 少步蒸馏权重与多卡推理支持<sup><a href="#r1">[1]</a></sup>。本报告分析对象为 vLLM-Omni 中该模型的实现与推理路径。</p>
+
+<h4>输入规格与序列长度（主示例 T2V-A14B @ 720P/81f，与图 1–图 5 完全一致）</h4>
+<table>
+<tr><th>名称</th><th>shape</th><th>含义 / 公式</th></tr>
+<tr><td>prompt → tokens</td><td>[1,512]</td><td>UMT5 tokenizer，截断/填充至 512</td></tr>
+<tr><td>e_text</td><td>[B,T,Dt] (1,512,4096)</td><td>UMT5-XXL 编码器输出（text_dim 4096）</td></tr>
+<tr><td>z_T（噪声 latent）</td><td>[C,F',H',W'] (16,21,90,160)</td><td>F'=(81−1)//4+1=21；H'=720//8=90；W'=1280//8=160</td></tr>
+<tr><td>x（patch 后 token 序列）</td><td>[B,L,C] (1,75600,5120)</td><td>L = F'×(H'/2)×(W'/2) = 21×45×80 = 75600；patch (1,2,2)</td></tr>
+<tr><td>q / k / v</td><td>[B,N,S,D] (1,40,75600,128)</td><td>S=L；N=40 头；D=128</td></tr>
+<tr><td>context（交叉注意力文本）</td><td>[B,T,C] (1,512,5120)</td><td>text_embedder 投影 4096→5120</td></tr>
+<tr><td>e（每块调制）</td><td>[B,6,C] (1,6,5120)</td><td>time_proj 输出 6×5120（TI2V 时逐 token [B,L,6,C]）</td></tr>
+<tr><td>epsilon（模型输出）</td><td>[C,F',H',W'] (16,21,90,160)</td><td>unpatchify 还原 latent 网格</td></tr>
+<tr><td>video</td><td>[3,F,H,W] (3,81,720,1280)</td><td>VAE 解码，clamp [−1,1]</td></tr>
+</table>
+
+<h2 id="sec1">1. 整体架构</h2>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    P["prompt"] -->|"tokens: [1,512]"| TE["UMT5EncoderModel"]
+    TE -->|"e_text: [B,T,Dt] (1,512,4096)"| TR["WanTransformer3DModel"]
+    N["noise"] -->|"z_T: [C,F',H',W'] (16,21,90,160)"| TR
+    T["timestep"] -.->|"t scalar"| TR
+    TR -->|"epsilon: [C,F',H',W'] (16,21,90,160)"| VD["VAEDecoder"]
+    VD -->|"video: [C,F,H,W] (3,81,720,1280)"| OUT["video"]
+    class TR core;
+    class TE,VD key;
+    class P,N,T,OUT aux;
+</div>
+<div class="diag-cap">图 1：Wan2.2 T2V 端到端推理主数据流（A14B，1280×720 / 81 帧 / B=1）。中心主脊为 prompt → 文本编码 → DiT 去噪 → VAE 解码；timestep 从侧边虚线注入。CFG、40 步去噪循环与调度器在 §3 展开；各张量 dtype 见规格表。</div>
+
+<table>
+<tr><th colspan="3">算子变量（整体流程）</th></tr>
+<tr><td>示例</td><td>(res) 1280×720, (frames) 81, (fps) 24, (steps) 默认 40 / DMD 固定 3</td><td>单请求 B=1；CFG 开启时每步 2 次前向</td></tr>
+<tr><td>WanTransformer3DModel</td><td>(blocks) 每专家 40 层 ×2 专家, (MoE 边界) 0.875×1000=875</td><td>高噪声专家 t≥875，低噪声专家 t&lt;875（diffuse 内按 timestep 切换）</td></tr>
+<tr><td>UMT5EncoderModel</td><td>(layers) 24, (Dt) 4096, (T) 512</td><td>transformers UMT5EncoderModel，prompt 编码一次、步骤间复用</td></tr>
+<tr><td>VAEDecoder</td><td>(z_dim) 16, (temporal) 4, (spatial) 8×8</td><td>Wan 视频 VAE（diffusers AutoencoderKLWan 结构），逐帧流式解码</td></tr>
+<tr><td>调度</td><td>(solver) unipc 默认 / euler, (shift) 5.0</td><td>flow-matching 预测：v = (x1−x0)</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>z_T / epsilon</td><td>[16,21,90,160]</td><td>fp32（噪声生成、调度与 VAE I/O 关键路径；模型输入每步转 bf16）</td></tr>
+<tr><td>x / q / k / v</td><td>[1,75600,5120] / [1,40,75600,128]</td><td>bf16 主计算</td></tr>
+<tr><td>e_text / context</td><td>[1,512,4096] / [1,512,5120]</td><td>bf16</td></tr>
+<tr><td>e（调制）</td><td>[1,6,5120]</td><td>fp32 关键路径（.float() 后计算）</td></tr>
+<tr><td>video</td><td>[3,81,720,1280]</td><td>fp32，clamp [−1,1]</td></tr>
+</table>
+
+<h3>1.1 统一命名规格</h3>
+<p>全文所有图中边标签统一为 <code>name: [dims] (values)</code>（边标签不写 dtype，dtype 一律在规格表）。维度符号：<code>B</code>=batch、<code>T</code>=文本长度、<code>C</code>=隐藏维/通道、<code>L</code>=视频 token 序列长度、<code>N</code>=头数、<code>S</code>=注意力序列长度、<code>D</code>=head_dim、<code>F/H/W</code>=像素帧/高/宽、<code>F'/H'/W'</code>=latent 帧/高/宽、<code>Dt</code>=文本隐藏维。三色高亮：<span style="color:#d93025">红 core</span>=DiT 块计算（注意力/FFN/专家 GEMM）；<span style="color:#1668dc">蓝 key</span>=其它关键模块（编码器/嵌入/VAE/head/调度）；灰 aux=范数、调制、残差、RoPE、数据张量等。</p>
+
+<h3>1.2 全局规格表（各变体）</h3>
+<table>
+<tr><th>变体（注册名 → 类）</th><th>主干</th><th>文本编码</th><th>VAE</th><th>条件 / 差异</th><th>默认采样</th></tr>
+<tr><td>T2V-A14B / Wan2.1（WanPipeline → Wan22Pipeline）</td><td>双专家 DiT：transformer + transformer_2，各 40 层 5120</td><td>UMT5-XXL (4096)</td><td>4×8×8, z16</td><td>纯文本；boundary_ratio 0.875</td><td>40 步，CFG 4.0，shift 5.0，unipc/euler</td></tr>
+<tr><td>I2V-A14B / Wan2.1（WanImageToVideoPipeline → Wan22I2VPipeline）</td><td>双专家 DiT（has_transformer_2 时）</td><td>UMT5 + CLIP（penultimate 图像嵌入，added KV）</td><td>4×8×8, z16</td><td>参考帧 CLIP 嵌入 + 16+4+16=36 通道拼接（Wan2.1 风格）</td><td>40 步，CFG 5.0，boundary 0.875</td></tr>
+<tr><td>TI2V-5B（WanImageToVideoPipeline，expand_timesteps）</td><td>单 transformer（含 image_dim 嵌入）</td><td>UMT5-XXL</td><td>更高空间压缩（代码注释 16×；读取 checkpoint vae 配置）</td><td>expand_timesteps：mask 混合首帧条件 + 逐 patch 时间步</td><td>40 步，CFG 5.0</td></tr>
+<tr><td>VACE（WanVACEPipeline → Wan22VACEPipeline）</td><td>WanVACETransformer3DModel（VACE 条件块）</td><td>UMT5-XXL</td><td>4×8×8, z16</td><td>T2V / R2V / V2V / MV2V 自推断；96 通道 vace_context（32 通道双区 latent + 64 通道 mask）</td><td>50 步，CFG 5.0，shift 3.0</td></tr>
+<tr><td>S2V（WanS2VPipeline → Wan22S2VPipeline）</td><td>WanS2VTransformer3DModel：32 层 dim 2048 单主干 + 音频注入 + motioner</td><td>UMT5（支持原版 T5 pth 转 UMT5）</td><td>4×8×8, z16</td><td>参考帧 + 音频（wav2vec2 + CausalAudioEncoder）+ 运动 token 滚窗</td><td>40 步，CFG 4.5，shift 3.0，fps 16</td></tr>
+<tr><td>DMD/DMD2 蒸馏（WanDMDPipeline / WanT2VDMD2Pipeline 等）</td><td>同上（可单专家）</td><td>同</td><td>同</td><td>FASTWAN_DMD_TIMESTEPS=(1000,757,522)</td><td>3 步，shift 8.0</td></tr>
+</table>
+
+<h3>1.3 Shape 核算表（主示例）与混合精度策略</h3>
+<table>
+<tr><th>阶段</th><th>算子</th><th>shape</th><th>核算</th></tr>
+<tr><td>像素视频</td><td>—</td><td>[3,81,720,1280]</td><td>F=81, H=720, W=1280</td></tr>
+<tr><td>latent</td><td>prepare_latents（randn）</td><td>[16,21,90,160]</td><td>F'=(81−1)//4+1=21；H'=720//8；W'=1280//8</td></tr>
+<tr><td>patchify</td><td>Conv3d (1,2,2) stride (1,2,2)</td><td>[1,5120,21,45,80] → [1,75600,5120]</td><td>L=21×45×80=75600</td></tr>
+<tr><td>文本投影</td><td>PixArtAlphaTextProjection</td><td>[1,512,4096] → [1,512,5120]</td><td>text_embedder（gelu_tanh）</td></tr>
+<tr><td>head</td><td>proj_out + unpatchify</td><td>[1,75600,64] → [16,21,90,160]</td><td>out 16 × prod(patch)=4 → 64/列</td></tr>
+<tr><td>VAE 解码</td><td>decoder（因果 Conv3d）</td><td>[3,81,720,1280]</td><td>上采样 4×8×8</td></tr>
+</table>
+<p>混合精度策略：主计算 bf16；fp32 关键路径为噪声初始化、timestep 嵌入与 AdaLN 调制、norm 统计、RoPE 计算、调度步与 VAE 编解码 I/O（代码中多处 <code>.float()</code> / <code>type_as</code> 切换，详见 §3.3）。token 数公式与 VAE 步长见 §0 表；两种专家权重不同但结构相同，一次前向只经过其中一个专家。</p>
+
+<h2 id="sec2">2. 关键模块</h2>
+
+<h3>2.1 去噪主干 WanTransformer3DModel（DiT，A14B 双专家）</h3>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    Z["z_T"] -->|"z_T: [C,F',H',W'] (16,21,90,160)"| PE["patch_embedding"]
+    PE -->|"x: [B,L,C] (1,75600,5120)"| BL["WanTransformerBlock ×40"]
+    CTX -.->|"context: [B,T,C] (1,512,5120)"| BL
+    E6 -.->|"e: [B,6,C] (1,6,5120)"| BL
+    ROT -.->|"cos_sin: [1,L,64]"| BL
+    BL -->|"h: [B,L,C] (1,75600,5120)"| NO["norm_out"]
+    NO --> PO["proj_out"]
+    PO -->|"y: [B,L,64] (1,75600,64)"| UP["unpatchify"]
+    UP -->|"epsilon: [C,F',H',W'] (16,21,90,160)"| EP["epsilon"]
+    class BL core;
+    class PE,PO key;
+    class Z,CTX,E6,ROT,NO,UP,EP aux;
+</div>
+<div class="diag-cap">图 2：WanTransformer3DModel 主干数据流（一次前向 = 单一专家 40 层；高/低噪声专家权重由 checkpoint 的 transformer/ 与 transformer_2/ 子目录分别加载，diffuse 按 boundary 切换）。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/wan2_2/wan2_2_transformer.py:783</code>（WanTransformer3DModel）· <code>…:994</code>（forward）· <code>…:928</code>（patch_embedding=Conv3dLayer）· <code>…:840</code>（_sp_plan）· <code>pipeline_wan2_2.py:363</code>（has_transformer_2）· <code>…:394/…:404</code>（transformer / transformer_2 权重源）</p>
+
+<table>
+<tr><th colspan="3">算子变量（主干）</th></tr>
+<tr><td>patch_embedding</td><td>(in) 16, (out) 5120, (kernel/stride) (1,2,2)</td><td>Conv3d 非重叠 patch</td></tr>
+<tr><td>WanTransformerBlock ×40</td><td>(dim) 5120, (num_heads) 40, (head_dim) 128, (ffn) 13824</td><td>每层含 self-attn + cross-attn + FFN（§2.2/图 3）</td></tr>
+<tr><td>norm_out / proj_out</td><td>(in) 5120, (out) 16×4=64</td><td>AdaLN(scale/shift) + Linear</td></tr>
+<tr><td>unpatchify</td><td>(permute) → flatten(2..7)</td><td>还原 (F',H',W') 网格</td></tr>
+<tr><td>MoE 路由</td><td>(boundary) 875/1000</td><td>t≥875 高噪声专家，t&lt;875 低噪声专家</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>z_T</td><td>[16,21,90,160]</td><td>fp32（入模型转 bf16）</td></tr>
+<tr><td>x / h</td><td>[1,75600,5120]</td><td>bf16</td></tr>
+<tr><td>e / ROPE cos_sin</td><td>[1,6,5120] / [1,75600,64]</td><td>fp32 关键路径</td></tr>
+<tr><td>y</td><td>[1,75600,64]</td><td>bf16</td></tr>
+</table>
+
+<h3>2.2 核心解码层 WanTransformerBlock ×40</h3>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    X["x"] --> N1["norm1"]
+    E6 -.->|"scale_shift_gate"| N1
+    N1 --> SA["self_attn"]
+    SA --> A1["add1"]
+    X -.-> A1
+    A1 --> N2["norm2"]
+    N2 --> CA["cross_attn"]
+    CTX --> CA
+    CA --> A2["add2"]
+    A1 -.-> A2
+    A2 --> N3["norm3"]
+    E6 -.->|"scale_shift_gate"| N3
+    N3 --> FF["ffn"]
+    FF --> A3["add3"]
+    A2 -.-> A3
+    A3 --> O["out"]
+    class SA,CA,FF core;
+    class N1,N2,N3,A1,A2,A3,X,O,CTX,E6 aux;
+</div>
+<div class="diag-cap">图 3：单层 WanTransformerBlock 展开（40 层重复；modulation 表达式与逐块 scale_shift_table 见规格表）。norm1/norm3 为 AdaLayerNorm（无 affine，scale/shift 由调制提供），norm2 为 LayerNorm（cross_attn_norm=True）；gate 残差由 e 的 gate 通道缩放。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/wan2_2/wan2_2_transformer.py:675</code>（WanTransformerBlock）· <code>…:732</code>（forward）· <code>…:730</code>（scale_shift_table [1,6,5120]）</p>
+
+<table>
+<tr><th colspan="3">算子变量（单块）</th></tr>
+<tr><td>modulation（AdaLN）</td><td>(expr) e=(scale_shift_table + timestep_proj).chunk(6)</td><td>6 通道 = shift/scale/gate(self) + shift/scale/gate(ffn)；表达式：norm(x)*(1+scale)+shift；x + gate*attn；norm(x)*(1+c_scale)+c_shift；x + c_gate*ffn</td></tr>
+<tr><td>self_attn</td><td>(num_heads) 40, (head_dim) 128, (QK-norm) RMSNorm, (rope) 3D</td><td>因果=False 全双向；RoPE 只加 q/k</td></tr>
+<tr><td>cross_attn</td><td>(T) 512 文本 token, (added_kv) I2V 图像嵌入（有则加）</td><td>q 来自视频 token，k/v 来自文本（+图像）；kv 每步重算</td></tr>
+<tr><td>ffn</td><td>(in) 5120, (out) 13824, (act) GELU(tanh)</td><td>ColumnParallelGELU(→13824) + RowParallel(→5120)；net_1 为兼容占位</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>x / attn 输出</td><td>[1,75600,5120]</td><td>bf16</td></tr>
+<tr><td>e</td><td>[1,6,5120]（+逐块 scale_shift_table）</td><td>fp32</td></tr>
+<tr><td>q/k/v</td><td>[1,40,75600,128]</td><td>bf16（QK-norm/RoPE 在 fp32 内完成）</td></tr>
+</table>
+
+<h4>2.2.1 注意力内部（WanSelfAttention / WanCrossAttention）与注意力掩码</h4>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    X["x"] --> QKV["QKVParallelLinear"]
+    QKV --> Q["q"]
+    QKV --> K["k"]
+    QKV --> V["v"]
+    Q --> QN["norm_q"]
+    K --> KN["norm_k"]
+    ROT -.->|"cos_sin"| Q
+    ROT -.->|"cos_sin"| K
+    QN --> FA["flash_attention"]
+    KN --> FA
+    V --> FA
+    FA --> O["to_out"]
+    O --> OUT["attn_out"]
+    class QKV,FA,O core;
+    class Q,K,V,QN,KN,ROT,X,OUT aux;
+</div>
+<div class="diag-cap">图 4：自注意力数据流（self-attn 用融合 QKVParallelLinear 一次 GEMM；cross-attn 用独立 ColumnParallel q/k/v + 可选 added KV 投影图像嵌入）。norm_q/norm_k 在 TP 下用 DistributedRMSNorm 保证与单卡数值等价；RoPE 作用于 q/k 之后进入 FlashAttention。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/wan2_2/wan2_2_transformer.py:354</code>（WanSelfAttention）· <code>…:489</code>（WanCrossAttention）· <code>…:377</code>（to_qkv 融合）· <code>…:52</code>（DistributedRMSNorm）</p>
+
+<table>
+<tr><th colspan="3">算子变量（注意力）</th></tr>
+<tr><td>QKVParallelLinear</td><td>(hidden) 5120 → (q) 40×128, (k/v) 40×128, (bias) 有</td><td>一次 GEMM 出 q/k/v（TP 切头）</td></tr>
+<tr><td>norm_q / norm_k</td><td>(eps) 1e-5</td><td>head 维 RMSNorm；TP 时全局 RMS（all-reduce 平方和）</td></tr>
+<tr><td>Attention</td><td>(softmax_scale) 1/sqrt(128), (causal) False, (qkv_layout) BSND</td><td>后端可插拔：FlashAttention/SDPA/cuDNN/FlashInfer/TRTLLM…</td></tr>
+<tr><td>cross-attn added KV</td><td>(added_kv_proj_dim) I2V 图像维</td><td>图像跨注意力结果与文本跨注意力结果相加后 to_out</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>q/k/v（投影输出）</td><td>[1,40,75600,128]</td><td>bf16；norm 统计/RoPE fp32</td></tr>
+<tr><td>cos/sin（RoPE）</td><td>[1,75600,64]（半维布局）</td><td>fp32</td></tr>
+<tr><td>attn_out</td><td>[1,75600,5120]</td><td>bf16</td></tr>
+</table>
+
+<h5>注意力掩码（本模型掩码维度最低，逐变体列明）</h5>
+<table>
+<tr><th>场景 / 掩码变体</th><th>构造与作用</th><th>KV 交互</th></tr>
+<tr><td>默认 T2V/I2V/TI2V/VACE/S2V 视频自注意力</td><td>无 mask：全双向 full-attention（causal=False，无注意力掩码张量）</td><td>无跨步 KV cache；文本 K/V 每步每块重算（缓存机会见 §3.7）</td></tr>
+<tr><td>序列并行（USP/ring）填充</td><td>mask_sp_padding=True 时构造 <code>[B,1,S,S]</code> 布尔掩码屏蔽 SP auto-padding token（varlen 注意力路径）</td><td>mask 只影响 padding 位置</td></tr>
+<tr><td>CFG（正/负分支）</td><td>CFG 并行把正负样本分到 2 卡；单卡时同一步 2 次前向（cfg_normalize=False）</td><td>两分支各自独立序列</td></tr>
+<tr><td>VACE / I2V 条件拼接</td><td>条件 latent/掩码在通道维拼入（96 通道 vace_context / 36 通道 I2V），不改变注意力掩码</td><td>—</td></tr>
+</table>
+
+<h3>2.3 位置编码：3D 轴向 RoPE（WanRotaryPosEmbed + RotaryEmbeddingWan，代码自定义 → 深挖）</h3>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    GRID["pos_grid"] --> AX["freqs_axis"]
+    AX -->|"concat: [1,L,1,128]"| CS["cos_sin"]
+    CS -->|"slice: [1,L,128]"| SL["slice_half_dim"]
+    SL -->|"cos/sin: [1,L,64]"| ROT["RoPE_3D"]
+    Q["q"] -->|"q: [B,N,S,D] (1,40,75600,128)"| ROT
+    K["k"] -->|"k: [B,N,S,D] (1,40,75600,128)"| ROT
+    ROT --> Q2["q_rot"]
+    ROT --> K2["k_rot"]
+    CACHE["cache"] -.->|"resolution cache"| ROT
+    class GRID,AX,CS,SL,ROT,Q,K,Q2,K2,CACHE aux;
+</div>
+<div class="diag-cap">图 5：Wan 3D 轴向 RoPE（旋转维 = head_dim，频率按 T/H/W 三轴切分 44/42/42 维；每轴频率对 repeat_interleave(2) 后取半维布局（每步 cos/sin 共 64 对作用于 128 维）。cos/sin 仅用于 q/k；按分辨率缓存（_cached_rope_emb），一次去噪全程复用；SP 时经 _sp_plan 沿序列维切片。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/wan2_2/wan2_2_transformer.py:161</code>（WanRotaryPosEmbed）· <code>…:211</code>（forward：三轴索引展开）· <code>…:1012</code>（分辨率缓存）· <code>vllm-omni/vllm_omni/diffusion/layers/rope.py:217</code>（RotaryEmbeddingWan）· <code>…:281</code>（rotate 实现）</p>
+
+<table>
+<tr><th colspan="3">算子变量（RoPE-3D 深挖）</th></tr>
+<tr><td>变体 / 旋转模式</td><td>(variant) 3D 轴向（T/H/W）, (rotate) 半维 + 对间交错（repeat_interleave 生成频率对后按索引取 cos/sin）</td><td>自定义模块 WanRotaryPosEmbed（非 RoFormer 直接 half-split，非 LLaMA 纯 interleave）</td></tr>
+<tr><td>频率计算</td><td>(base θ) 10000, 每轴 θ^(−arange(0,d,2)/d)</td><td>t 轴 22 对(44 维) / h 轴 21 对(42 维) / w 轴 21 对(42 维)；d=128 时共 64 对</td></tr>
+<tr><td>位置网格</td><td>(f) 0..F'−1 (21), (h) 0..H'−1 (45), (w) 0..W'−1 (80)</td><td>三轴索引 broadcast → 每 token 独立 (f,h,w)</td></tr>
+<tr><td>应用与缓存</td><td>(对象) 仅 q、k；v 不旋转</td><td>fp32 计算后转 bf16；按 (F',H',W') 分辨率缓存；SP 经 rope 节点 split_output=True 自动切分</td></tr>
+<tr><th colspan="3">张量 dtype / 对比</th></tr>
+<tr><td>cos/sin</td><td>[1,75600,64]（半维布局）</td><td>fp32</td></tr>
+<tr><td>q / k</td><td>[1,40,75600,128]</td><td>bf16（旋转在 fp32 内完成）</td></tr>
+<tr><td>对比</td><td>RoFormer：half-split 全 head；LLaMA：interleave；Wan：3D 轴向 + 频率对重复</td><td>维度切分与 Wan 2.1/2.2 技术资料描述的 3D RoPE 设计一致<sup><a href="#r5">[5]</a></sup>；详细频率表见代码</td></tr>
+</table>
+
+<h3>2.4 条件注入与逐块调制（WanTimeTextImageEmbedding + AdaLayerNorm）</h3>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    T["timestep"] --> SIN["sinusoidal_embedding"]
+    SIN --> MLP["time_embedder"]
+    MLP --> P6["time_proj"]
+    P6 -->|"e: [B,6,C] (1,6,5120)"| E6["e"]
+    ET["e_text"] -->|"e_text: [B,T,Dt] (1,512,4096)"| TPR["text_embedder"]
+    TPR -->|"context: [B,T,C] (1,512,5120)"| CTX["context"]
+    IMG["image_embeds"] -.->|"optional"| IME["image_embedder"]
+    IME -.-> CTX
+    E6 -.->|"modulation"| BL["WanTransformerBlock ×40"]
+    CTX -->|"cross_kv"| BL
+    class T,SIN,MLP,P6,E6,ET,TPR,CTX,IMG,IME,BL aux;
+</div>
+<div class="diag-cap">图 6：条件嵌入（timestep + 文本 + 可选图像）与调制通道（AdaLN 展开式见规格表；TI2V 时 timestep_proj 逐 patch token 展开 [B,L,6,C]，见 TimestepProjPrepare）。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/wan2_2/wan2_2_transformer.py:265</code>（WanTimeTextImageEmbedding）· <code>…:313</code>（TimestepProjPrepare）· <code>…:333</code>（OutputScaleShiftPrepare）· <code>pipeline_wan2_2.py:976</code>（encode_prompt）</p>
+
+<table>
+<tr><th colspan="3">算子变量（条件 / 调制）</th></tr>
+<tr><td>timestep 路径</td><td>(freq_dim) 256 → MLP(5120) → SiLU → time_proj → (6×5120)</td><td>fp32 计算；逐块 + scale_shift_table</td></tr>
+<tr><td>text 路径</td><td>(text_dim) 4096 → 5120（PixArtAlpha，gelu_tanh）</td><td>文本 token 512；I2V 时图像嵌入 concat 在文本前（512 固定文本上下文之后的图像段）</td></tr>
+<tr><td>AdaLN 展开</td><td>(expr) e=(ss_table+t_proj).chunk(6); x*=(1+scale)+shift</td><td>norm1/norm3 无 affine；gate 乘在残差上</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>timestep / e</td><td>[B] / [1,6,5120]</td><td>fp32 关键路径</td></tr>
+<tr><td>context</td><td>[1,512,5120]</td><td>bf16</td></tr>
+</table>
+
+<h3>2.5 文本编码器 UMT5-XXL（transformers 组件，加载于 pipeline）</h3>
+<div class="mermaid">
+flowchart TD
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    P["prompt"] --> TOK["tokenizer"]
+    TOK -->|"ids [1,512]"| EMB["embed_tokens"]
+    EMB -->|"h: [B,T,Dt] (1,512,4096)"| UM["UMT5EncoderModel"]
+    UM -->|"last_hidden_state"| TRIM["trim_pad"]
+    TRIM -->|"e_text: [B,T,Dt] (1,512,4096)"| OUT["e_text"]
+    class UM key;
+    class P,TOK,EMB,TRIM,OUT aux;
+</div>
+<div class="diag-cap">图 7：文本编码路径（UMT5-XXL，24 层编码器；vllm-omni 直接使用 transformers UMT5EncoderModel，并按实际长度截断后补零至 512）。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:426</code>（AutoTokenizer）· <code>…:433</code>（UMT5EncoderModel.from_pretrained）· <code>…:976</code>（encode_prompt：截断/补零/CFG 负样本）· <code>pipeline_wan2_2_s2v.py:436</code>（S2V 原版 T5 pth → UMT5 转换）</p>
+
+<table>
+<tr><th colspan="3">算子变量（UMT5-XXL）</th></tr>
+<tr><td>配置（S2V 文件内 _WAN_UMT5_CONFIG）</td><td>(layers) 24, (d_model) 4096, (d_ff) 10240, (heads) 64, (vocab) 256384</td><td>gated gelu_new；相对位置桶 32/128</td></tr>
+<tr><td>输出处理</td><td>(max_len) 512</td><td>按 attention_mask 截断真实长度再零填充（避免 pad 语义污染）</td></tr>
+<tr><td>使用位置</td><td>prompt 每请求编码一次；CFG 时额外编码空串负样本</td><td>步骤间复用（可 offload/保留 CPU，见 §3.4）</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>ids</td><td>[1,512]</td><td>int64</td></tr>
+<tr><td>e_text</td><td>[1,512,4096]</td><td>bf16</td></tr>
+</table>
+
+<h3>2.6 视频 VAE（Wan VAE：diffusers AutoencoderKLWan + vllm-omni 分布式封装）</h3>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    V["video"] -->|"video: [C,F,H,W] (3,81,720,1280)"| CI["conv_in"]
+    CI -->|"h: [96,F,H,W]"| ED["encoder_down_blocks ×3"]
+    ED -->|"h_mid: [384,F',H',W']"| MID["mid_block"]
+    MID -->|"h_mid: [384,F',H',W']"| QC["quant_conv"]
+    QC -->|"params: [32,F',H',W']"| DS["gauss_sample"]
+    DS -->|"z: [C,F',H',W'] (16,21,90,160)"| PQC["post_quant_conv"]
+    PQC -->|"z: [C,F',H',W'] (16,21,90,160)"| DD["decoder_up_blocks ×3"]
+    DD --> CO["conv_out"]
+    CO -->|"video_rec: [C,F,H,W] (3,81,720,1280)"| OUT["video_out"]
+    class CI,ED,QC,DS,PQC,DD,CO key;
+    class V,MID,OUT aux;
+</div>
+<div class="diag-cap">图 8：Wan 视频 VAE 编解码链（因果 3D 卷积，时间下采样 [F,T,T]=[False,True,True] → 4×；空间 8×8；z=16；latents_mean/std 归一化由 vllm-omni 在 pipeline 内外包）。vllm-omni 的分布式封装补充：逐时间片解码（feat_cache 滑窗）、空间 tiling + blend、按 高/宽空间切分多卡解码、流式按帧输出 chunk（decode_with_chunks）。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_wan.py:28</code>（OmniAutoencoderKLWan，autocast + 流式）· <code>…:182</code>（DistributedAutoencoderKLWan：tile_split/tile_exec/encode）· <code>…:403</code>（spatial_shard 判定）· 结构主体继承 <code>diffusers.models.autoencoders.AutoencoderKLWan</code>（repo 锁 diffusers==0.40.0）· <code>wan_spatial_shard.py</code>（宽度/高度切分解码）</p>
+
+<table>
+<tr><th colspan="3">算子变量（Wan VAE）</th></tr>
+<tr><td>结构</td><td>(base_dim) 96, (dim_mult) [1,2,4,4], (num_res_blocks) 2, (z_dim) 16</td><td>WanEncoder3d / WanDecoder3d / WanResidualBlock / WanCausalConv3d / WanMidBlock（含 2D attention）</td></tr>
+<tr><td>压缩</td><td>(temporal) 4, (spatial) 8×8</td><td>F'=(F−1)//4+1；H/8, W/8</td></tr>
+<tr><td>归一化</td><td>latents_mean / latents_std（每通道 16 个标量，checkpoint 配置）</td><td>编码：z=(z−mean)*std；解码：z/std+mean（pipeline 内外包，VAE 本身不归一化）</td></tr>
+<tr><td>分布式执行</td><td>(tiling) min 256/stride 192 空间拼贴, (spatial shard) width/height 两种模式, (streaming) 逐 latent 帧 on_chunk</td><td>vae-patch-parallel；非属主 rank 丢弃 chunk（_discard_decoded_chunk）</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>video</td><td>[3,81,720,1280]</td><td>fp32（编码前转 bf16 autocast；输出 fp32 clamp）</td></tr>
+<tr><td>z</td><td>[16,21,90,160]</td><td>fp32（VAE 前/后归一化）</td></tr>
+</table>
+
+<h3>2.7 系列差异（I2V / TI2V-5B / VACE / S2V / DMD）</h3>
+<p>同一 T2V 主干按“条件注入点”派生系列变体（图 1 的 WanTransformer3DModel 在各变体中的具体构成）：</p>
+<table>
+<tr><th>变体</th><th>条件注入方式</th><th>主干差异</th><th>关键常量 / 代码</th></tr>
+<tr><td>I2V（Wan2.1 风格）</td><td>CLIP penultimate 隐藏层 → 图像嵌入（cross-attn added KV，<code>add_k_proj/add_v_proj</code>）；像素条件经 VAE → latent，拼接 mask(4ch)+cond(16ch)=20ch，与 16ch 噪声 concat 成 36 输入通道</td><td>to_k/v 之外每块多 add_k/add_v + norm_added_k；图像上下文 = 总长 −512</td><td>in_channels=36；pipeline_wan2_2_i2v.py:174（Wan22I2VPipeline）</td></tr>
+<tr><td>TI2V-5B（expand_timesteps）</td><td>首帧条件：mask 混合 <code>(1−mask)*cond + mask*noise</code>，<b>逐 patch 展开 timestep</b>（mask 降采样 stride 2 每 2×2 patch 一个 t）；条件 latent 帧首帧注入，模型输出后回混</td><td>单 transformer；VAE 空间压缩更高（代码注释 16，像素对齐 32 整除）；out_channels=16（噪声通道）</td><td>expand_timesteps=True；pipeline_wan2_2.py:564、pipeline_wan2_2_i2v.py:915</td></tr>
+<tr><td>VACE（视频创建/编辑）</td><td>参考图/源视频/掩码：VAE 分别编码 inactive/reactive 双区后拼 32 通道，掩码 8×8 块采样成 64 通道 → <b>96 通道 vace_context</b> → vace_patch_embedding → VACE 条件块逐层产出 hint 加到指定层（vace_layers_mapping）</td><td>WanVACETransformer3DModel：vace_blocks（VaceWanTransformerBlock：proj_in 在 block0 融合、proj_out 产 hint）+ vace_context_scale 缩放</td><td>flow_shift 3.0、50 步默认；pipeline_wan2_2_vace.py:186；wan2_2_vace_transformer.py:83</td></tr>
+<tr><td>S2V（语音驱动）</td><td>音频 → wav2vec2-CTC 25 层 hidden → CausalAudioEncoder 时间 token（每帧 4+1）→ 8 个注入层 AudioInjector_WAN 交叉注意力（仅 noisy 段）；参考帧 latent + 运动 token（motioner，1024 token）分段调制（trainable_cond_mask 0/1/2）</td><td>WanS2VTransformer3DModel：32 层 dim 2048 主链 + 段级 6 通道调制 + 运动生成器（motioner / framepack 二选一）；FPS 分桶对齐（30→16）</td><td>多 clip 自回归滚窗（motion_frames 73 重叠帧）；输出带音频（fps 16）；pipeline_wan2_2_s2v.py:496；wan2_2_s2v_transformer.py:1093</td></tr>
+<tr><td>DMD / DMD2 蒸馏</td><td>—</td><td>同一主干 + DMD2PipelineMixin / 固定 timesteps</td><td>FASTWAN_DMD_TIMESTEPS=(1000,757,522)；shift 8.0；pipeline_wan2_2.py:48、:1126</td></tr>
+</table>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    X["x"] -->|"x: [B,S,C]"| BL["WanS2VTransformerBlock ×32"]
+    R["ref_latents"] -->|"ref tokens"| BL
+    M["motion_tokens"] -->|"motion tokens"| BL
+    AU["audio_tokens"] -.->|"8 inject"| BL
+    T6["e_seg"] -.->|"segment mod"| BL
+    BL -->|"h: [B,S,C]"| P["proj_out"]
+    P -->|"epsilon: [C,F',H',W']"| O["out"]
+    class BL core;
+    class R,M,AU,X,P,O,T6 aux;
+</div>
+<div class="diag-cap">图 9：S2V 主干差异示意（段级调制 + 音频注入 + 参考/运动 token 附加；S2V 单主干 32 层、dim 2048，非 MoE 双专家）。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/wan2_2/wan2_2_s2v_transformer.py:1093</code>（WanS2VTransformer3DModel.forward）· <code>…:222</code>（WanS2VTransformerBlock 段调制）· <code>…:479</code>（AudioInjector_WAN）· <code>…:939</code>（FramePackMotioner）· <code>pipeline_wan2_2_s2v.py:496</code></p>
+
+<table>
+<tr><th colspan="3">算子变量（S2V 主干）</th></tr>
+<tr><td>段调制</td><td>(expr) e=[emb, seg_boundary]; emb [B,6,2,C] 分两段（noisy / ref+motion+zero-t）分别 scale/shift/gate</td><td>t 序列第 2 段承载零时间步广播（zero_timestep）</td></tr>
+<tr><td>音频注入</td><td>(layers) [0,4,8,12,16,20,24,27] → 8 注入</td><td>wav2vec2(25 层)+CausalAudioEncoder；每视频时间单位 4+1 token</td></tr>
+<tr><td>motioner</td><td>(dim) 2048, (layers) 13, (patch) (2,4,4), (token) 1024</td><td>Swin/Causal self-attn + grid RoPE（纯 nn.* 无 TP）</td></tr>
+<tr><th colspan="3">张量 dtype</th></tr>
+<tr><td>x / h</td><td>[1,S,2048]</td><td>bf16</td></tr>
+<tr><td>音频 emb</td><td>[num_layers, C_audio, T_bucket]</td><td>bf16</td></tr>
+</table>
+
+<h2 id="sec3">3. 推理优化</h2>
+<p class="note">标注说明：<b>官方（vllm-omni 内置）</b>指代码/文档/性能面板直接提供的能力与数据；<b>社区</b>指外部生态实现。本节为理论核算（不含 kernel 启动/调度器/IO，实际为理论的 1.2–1.5×）。</p>
+
+<h3>3.1 计算量与计算强度（单次前向 = 单专家 40 层；B=1，S=75600，C=5120，ffn=13824，N=40，D=128，T=512）</h3>
+<table>
+<tr><th>模块（§2）</th><th>算子清单</th><th>FLOPs 公式</th><th>每层 FLOPs</th><th>占比</th></tr>
+<tr><td>self_attn（图 3/4）</td><td>QKV+O 共 4 GEMM</td><td>4·(2·S·C²)</td><td>≈1.59e13</td><td>≈10%</td></tr>
+<tr><td>self_attn（图 4）</td><td>QKᵀ + ·V（O(S²)）</td><td>2·(2·N·S²·D)</td><td>≈1.17e14</td><td><b>≈72%（主导）</b></td></tr>
+<tr><td>cross_attn（图 3）</td><td>q 投影 + 文本 k/v + QKᵀ/·V + O</td><td>≈3·(2·S·C²) + 2·(2·N·S·T·D)</td><td>≈9.6e12</td><td>≈6%</td></tr>
+<tr><td>ffn（图 3）</td><td>2 个 Linear（GELU 计入向量）</td><td>2·(2·S·C·ffn)</td><td>≈2.14e13</td><td>≈13%</td></tr>
+<tr><td>norm/RoPE/调制/残差</td><td>≈15 个向量算子</td><td>≈15·(2·S·C)</td><td>≈1.2e10</td><td>≈0%</td></tr>
+<tr><td colspan="3"><b>每层合计</b></td><td><b>≈1.63e14</b></td><td>—</td></tr>
+<tr><td colspan="3">每前向（40 层）</td><td>≈6.52e15 ≈ 6.5 PFLOPs</td><td>—</td></tr>
+<tr><td colspan="3">整段生成 = 前向 × 步数 × CFG（40 步 ×2 = 80 前向）</td><td>≈5.2e17 ≈ 0.52 EFLOPs</td><td>—</td></tr>
+</table>
+<p>计算强度：GEMM 权重复用 S 次 → 强度 ≈ 2S ≈ 1.5e5 FLOPs/byte（bf16），远超常见机器平衡点（H100 ≈295、RTX 4090 ≈165）→ <b>计算受限（compute-bound）</b>；优化应聚焦 FLOPs 削减（FP8、稀疏、步蒸馏、MoE 单专家激活、序列并行降每卡 S² 注意力）。文本编码与 VAE 相对 DiT 占比较小（文本每请求一次；VAE 每请求一次且以流式/tiling 控制显存）。</p>
+
+<h4>昇腾 950 系列理论性能预估（§3.1 必填；口径：仅单前向/单卡理论，未含 kernel 启动等，实际 1.2–1.5×）</h4>
+<p>M_vec 按算子明细累计（每层 ≈32.75·S·C + 6·S·ffn 元素 ≈1.9e10；×40 层 ×2 B ≈ 1.52 TB/前向，其中 AdaLN 6 通道调制与 gate 残差为主）。</p>
+<table>
+<tr><th>芯片</th><th>T_cube（445/432.6 TF）</th><th>T_vec(带宽)（1.6 / 4.0 TB/s）</th><th>未融合</th><th>融合（掩盖）</th><th>融合加速</th><th>完整生成（40 步×CFG2=80 前向）</th></tr>
+<tr><td>Ascend 950PR（主，128 GB @1.6 TB/s）</td><td>6.52e15/445e12 ≈ 14.7 s</td><td>1.52e12/1.6e12 ≈ 0.95 s（η=0.8 → 1.19 s）</td><td>≈15.7–15.9 s</td><td>≈14.7 s</td><td>≈1.065×（η=1）~1.08×</td><td>≈1176 s（融合，单芯片串行）</td></tr>
+<tr><td>Ascend 950DT（对照，96 GB @4.0 TB/s）</td><td>6.52e15/432.6e12 ≈ 15.1 s</td><td>1.52e12/4.0e12 ≈ 0.38 s</td><td>≈15.5 s</td><td>≈15.1 s</td><td>≈1.025×</td><td>≈1208 s</td></tr>
+</table>
+<p class="note">注：单芯片无法驻留双专家 56 GB（bf16）权重——上述为“单专家单前向”串行理论；实际部署按 §3.2 多卡/offload 组合，并以 DMD 3 步或 CFG 并行等降低整段时间。dtype 主计算 bf16；若 FP8 则 FLOPs 上限翻倍、通信/显存减半（见 §3.3）。</p>
+
+<h3>3.2 多卡并行（官方 vllm-omni）</h3>
+<p>理论通信量（每前向，单专家 14B；c=2 B/元素；R 卡）：</p>
+<table>
+<tr><th>策略</th><th>机制</th><th>通信量（近似）</th><th>数值（本模型）</th></tr>
+<tr><td>HSDP（FSDP2 权重分片）</td><td>每层权重 all-gather 后前向</td><td>≈ P·c / R（逐层）</td><td>14B×2=28 GB/前向总量；R=8 → ≈3.5 GB/卡/前向</td></tr>
+<tr><td>USP / Ulysses（序列并行）</td><td>QKV/attn-out 之间 all-to-all</td><td>≈ L·2·B·S·(H)·c（聚合）</td><td>40×2×75600×5120×2 ≈ 62 GB/前向（聚合；NVLink ≈450–900 GB/s 时可重叠）</td></tr>
+<tr><td>TP（张量并行）</td><td>线性切分，每块 2 次 all-reduce</td><td>≈ L·2·(R−1)/R·B·S·H·c</td><td>同量级（激活 B·S·H）</td></tr>
+<tr><td>CFG 并行</td><td>正/负分支分 2 卡</td><td>每步交换分支噪声预测（≈2×19 MB latent）</td><td>极小；每卡省去分支重复计算</td></tr>
+<tr><td>PP（流水并行）</td><td>块间 P2P（make_layers + IntermediateTensors）</td><td>(#stages−1)·B·S·H·c</td><td>小（每边界 774 MB×micro-batch）</td></tr>
+</table>
+<p>选型结论：长视频序列（S=75600）→ USP 收益随 S 增长（每卡注意力 O((S/R)²)）；14B×2 大模型 → HSDP 分片权重（配合 CFG 并行把 8 卡切为 usp4×cfg2，见仓库推荐部署）；延迟敏感 → TP。官方推荐 8 卡配置：<code>--use-hsdp --usp 4 --cfg-parallel-size 2 --vae-patch-parallel-size 8 --vae-use-tiling</code>（蒸馏版去 CFG）。</p>
+
+<h3>3.3 低精量化（bf16 主计算 + fp32 关键路径；官方量化支持）</h3>
+<p>主计算 bf16（参数 dtype 默认 bf16，autocast 由平台上下文包裹）。fp32 关键路径：噪声 randn（prepare_latents）、timestep 嵌入与 AdaLN 调制（condition_embedder 内多处 <code>.float()</code>）、norm 统计（RMSNorm 内部 fp32）、RoPE 频率与旋转、VAE 编解码 I/O 与 latents 归一化、调度步（WanEuler/UniPC step 内 fp32）。<br>
+官方（vllm-omni）量化：Linear 层带 <code>quant_config</code> 透传（量化后端见 vllm_omni/quantization，含 MXFP8/MXFP4 合并工具 <code>quantization/tools/merge_mxfp8_checkpoint.py</code>，标注支持 Wan2.2-T2V-A14B / I2V-A14B / TI2V-5B）；Transformer 的 cross-attn KV 显式关闭逐块 FP8 KV 量化（质量优先）。W4A16（AutoRound）有端到端测试（<code>tests/e2e/offline_inference/test_wan22_autoround_w4a16_expansion.py</code>）。<b>社区</b>：nvidia Wan2.2 FP8 变体、NVFP4 低比特方案等外部仓库。</p>
+
+<h3>3.4 显存优化（含理论估算）</h3>
+<table>
+<tr><th>场景</th><th>模型</th><th>精度</th><th>权重</th><th>激活峰值</th><th>合计参考</th></tr>
+<tr><td>单卡无 offload</td><td>14B 单专家（DMD/单专家权重）</td><td>bf16</td><td>28 GB</td><td>≈3–5 GB</td><td>≈32 GB（可 40–48G 卡）</td></tr>
+<tr><td>单卡双专家 + UMT5 常驻</td><td>MoE 2×14B</td><td>bf16</td><td>56 + ≈24–26 GB</td><td>≈5 GB</td><td>≈85 GB（≈80G 卡极限，需 offload 或量化）</td></tr>
+<tr><td>单卡 CPU offload（专家/T5 换出）</td><td>双专家</td><td>bf16</td><td>28 GB 驻留</td><td>≈5 GB</td><td>≈33 GB</td></tr>
+<tr><td>多卡 HSDP R=8</td><td>双专家 + T5 分片/独立</td><td>bf16</td><td>≈(56+24)/8≈10 GB/卡</td><td>≈5 GB（USP 再 /R）</td><td>≈10–16 GB/卡</td></tr>
+<tr><td>5B 级（TI2V-5B / S2V）+ T5 on CPU</td><td>单 transformer</td><td>bf16</td><td>≈10 GB</td><td>≈1 GB</td><td>≈11 GB（24 GB 卡可跑）</td></tr>
+</table>
+<ul>
+<li>FlashAttention 免去 O(S²) 分数矩阵：否则单层 40×75600²×2B ≈ 457 GB，不可行。</li>
+<li>每层激活峰值 = FFN 中间 [B,S,ffn] ≈ 75600×13824×2 ≈ 2.09 GB；注意力缓冲 ≈4·S·H·c ≈3.1 GB。</li>
+<li>官方机制：组件发现（_dit_modules/_encoder_modules/_vae_modules）驱动的 CPU/逐层 offload；UMT5 专用 offload plan（OffloadPlan，T5 分块逐层换出，dlo 权重复制）；denoise 后 <code>empty_cache()</code> 再 VAE 解码防 OOM；VAE tiling（min 256/stride 192）与逐 latent 帧流式解码（feat_cache），大分辨率不整段物化；VAE patch 并行/空间切分多卡；逐层 offload 块属性（_layerwise_offload_blocks_attrs）；HSDP 只分片 blocks（_hsdp_shard_conditions）。</li>
+</ul>
+
+<h3>3.5 FA / 稀疏注意力（官方 vllm-omni）</h3>
+<p>视频自注意力与交叉注意力默认全局窗口（causal=False，无 mask）；由可插拔后端执行（vllm_omni/diffusion/attention/backends：flash_attn / sdpa / cudnn / flashinfer / ring / trtllm 等，另有 FASTVIDEO_VSA 稀疏后端的可学习门控投影 to_gate_compress，见 2.2）。序列并行支持 Ulysses（all-to-all）与 Ring（分块+局部注意力）。<b>Skip-Softmax（官方新特性）</b>：Blackwell（sm_100/103，head_dim 128）上 TRTLLM_ATTN 后端可跳过 softmax 部分 token（校准曲线或绝对阈值 + timestep 门控 <code>disabled_until_timestep</code>），只加速去噪后期；与 Ulysses 兼容、与 Ring 不兼容，BF16-only（实测见 §4）。</p>
+
+<h3>3.6 少步蒸馏与去噪缓存（官方）</h3>
+<ul>
+<li>DMD 蒸馏权重（model_index._class_name=WanDMDPipeline）：vllm-omni 识别后固定 3 步 timesteps（1000/757/522，flow_shift 8.0）——<code>FASTWAN_DMD_TIMESTEPS</code>，去噪循环内 predict_clean + add_noise 两段式推进（is_dmd 分支）。</li>
+<li>DMD2 变体：WanT2VDMD2Pipeline / WanI2VDMD2Pipeline（DMD2PipelineMixin + __init_dmd2__），保留训练时 3 步转移语义。</li>
+<li>Cache-DiT（仓库缓存加速）：Wan22Pipeline/I2V/VACE 注册 enable_cache_for_wan22（双专家按 high/low 步数拆分缓存计划），S2V 用专用 Wan22S2VCachedAdapter（音频注入层在缓存块外重放）；TeaCache/MagCache/StepCache 为通用缓存后端框架。推理期文本 K/V 缓存机会见 §3.7。</li>
+<li><b>社区</b>：FastWan / Phased-DMD 等外部蒸馏与缓存脚本不属于本仓库。</li>
+</ul>
+
+<h3>3.7 融合算子（DiT 块算子分类与融合建议）</h3>
+<table>
+<tr><th>算子</th><th>类型</th><th>输入 → 输出 shape</th><th>瓶颈</th></tr>
+<tr><td>norm1/norm3（AdaLayerNorm）+ 6 通道调制</td><td>向量</td><td>[B,L,C] + e[B,6,C] → [B,L,C]</td><td>带宽</td></tr>
+<tr><td>QKV 投影（QKVParallelLinear，已融合 3→1 GEMM）</td><td>矩阵 GEMM</td><td>[B,L,C]×[C,3C] → [B,L,3C]</td><td>算力</td></tr>
+<tr><td>norm_q / norm_k（RMSNorm）</td><td>向量</td><td>[B,L,3C 分片] → 同左</td><td>带宽</td></tr>
+<tr><td>RoPE-3D</td><td>向量（复数乘）</td><td>[B,N,S,D] → 同左</td><td>带宽（fp32）</td></tr>
+<tr><td>FlashAttention（QKᵀ+softmax+·V）</td><td>已融合矩阵</td><td>q,k,v [B,N,S,D] → [B,N,S,D]</td><td>算力 O(S²)</td></tr>
+<tr><td>to_out（RowParallel）+ gate 残差</td><td>GEMM + 向量</td><td>[B,L,C] → [B,L,C]</td><td>算力 / 带宽</td></tr>
+<tr><td>cross-attn 文本 k/v 投影</td><td>矩阵 GEMM（T≪S）</td><td>[B,T,C]×[C,C] → [B,T,C]</td><td>算力（可缓存）</td></tr>
+<tr><td>ffn 上投影（ColumnParallelGELU：Linear+GELU 已融合）+ 下投影</td><td>GEMM + 向量</td><td>[B,L,C]→[B,L,13824]→[B,L,C]</td><td>算力</td></tr>
+<tr><td>gate 残差 / 残差 add</td><td>向量</td><td>[B,L,C]</td><td>带宽</td></tr>
+</table>
+<p>每块 ≈11 个 GEMM（算力受限）+ ≈15 个向量算子（带宽受限；一次全量 [B,L,C] 元素访问 ≈1.5 GB）。融合建议：① QKV 单 GEMM——本仓库已通过 QKVParallelLinear 完成；② GEMM+epilogue——FFN 上投影 GELU 已融合（ColumnParallelGELU），建议 O 投影把 residual+gate 折入 epilogue（cuBLASLt/CUTLASS/Inductor）；③ 向量链融合——norm1→AdaLN scale/shift→RoPE(仅 q/k)→FA prologue 单核处理；④ FlashAttention 已融合 QKᵀ+softmax+·V；⑤ 文本 K/V 缓存——e_text 在 40 步内不变，目前每步每块重算 to_k/to_v 与注意力（当前实现逐前向重算），可缓存跨步复用；⑥ 混合精度——向量链 fp32 累加/换算点最小化。融合后向量带宽占比：950PR 约 6–8% → 融合收益 ≈1.06–1.08×（见 3.1 表）。</p>
+
+<h3>3.8 其他（官方宣传特性与仓库能力）</h3>
+<ul>
+<li><b>Diffusion-MoE 激活稀疏</b>：每步只激活一个 14B 专家（boundary 875/1000），权重 2×、计算 1×。</li>
+<li><b>VAE 高压缩</b>：4×8×8（视频 token 降 256×，patch 后再 4×）；TI2V 变体更高空间压缩进一步减 token。</li>
+<li><b>TP 数值等价</b>：DistributedRMSNorm 跨 rank 全局 RMS（对 q/k/FFN 前 norm），TP 结果与单卡一致。</li>
+<li><b>RoPE 分辨率缓存</b>：同一 (F',H',W') 的 cos/sin 只算一次，全去噪轨迹复用。</li>
+<li><b>请求批处理</b>：batch_compatibility_key（如图像条件/参考数/音频）分桶；DiffusionRequestBatch collate + split_diffusion_output_by_request。</li>
+<li><b>LoRA</b>：WanLoraLoaderMixin + stacked_params_mapping（融合 QKV 的 LoRA 分解装载），支持 transformer/transformer_2 双专家 LoRA。</li>
+<li><b>组件级 offload / 逐层 offload / HSDP / PP</b>：见 3.4/3.2；denoise 进度/时间分阶段剖析（ProfilerMixin）内置。</li>
+<li><b>输出后处理</b>：帧插值（interpolate_video_tensor，可选）、VideoProcessor 后处理、S2V 视频+音频流复用输出。</li>
+</ul>
+
+<h2 id="sec4">4. 性能与加速数据</h2>
+<p>性能数据均带配置与来源；不含各卡算力/相对算力比表。</p>
+
+<h3>性能数据表（官方 vllm-omni 仓库性能面板 / 文档）</h3>
+<table>
+<tr><th>模型</th><th>卡 / 并行</th><th>分辨率·帧·步数</th><th>配置</th><th>Mean 延迟</th><th>来源</th></tr>
+<tr><td>Wan2.2-T2V-A14B-Diffusers</td><td>A100-SXM4-80GB（CFG2·USP2·HSDP on）</td><td>854×480 / 80f / 3 步</td><td>VAE-PP 1</td><td>24.68 s</td><td><sup><a href="#r7">[7]</a></sup></td></tr>
+<tr><td>同上</td><td>同上</td><td>854×480 / 80f / 3 步</td><td>VAE-PP 4</td><td>21.68 s</td><td><sup><a href="#r7">[7]</a></sup></td></tr>
+<tr><td>同上</td><td>同上</td><td>1280×720 / 80f / 6 步</td><td>VAE-PP 1</td><td>124.66 s</td><td><sup><a href="#r7">[7]</a></sup></td></tr>
+<tr><td>同上</td><td>同上</td><td>1280×720 / 80f / 6 步</td><td>VAE-PP 4</td><td>117.44 s</td><td><sup><a href="#r7">[7]</a></sup></td></tr>
+<tr><td>同上（混合负载）</td><td>同上</td><td>480p/480p-120f/720p 混合</td><td>VAE-PP 1 / 4</td><td>79.2 / 74.5 s</td><td><sup><a href="#r7">[7]</a></sup></td></tr>
+</table>
+<p class="note">注：表中“步数”即 benchmark 请求配置的 num_inference_steps（性能面板短步负载）；真实质量生成通常 40 步，总延迟近似线性外推（见 §3.1 理论核算）。卡数/互联未在面板声明。</p>
+
+<h3>加速效果表（技术 → 前后对比）</h3>
+<table>
+<tr><th>加速手段</th><th>前 → 后（时间 / 配置）</th><th>加速比</th><th>适用</th><th>来源 / 属性</th></tr>
+<tr><td>VAE patch 并行（PP1→4）</td><td>720p：124.66 → 117.44 s；480p：24.68 → 21.68 s</td><td>≈1.06× / ≈1.14×</td><td>解码为瓶颈时</td><td>官方（vllm-omni 面板）<sup><a href="#r7">[7]</a></sup></td></tr>
+<tr><td>Skip-Softmax（TRTLLM_ATTN，B300）</td><td>dense 1.000× → s=0.65,D=0.86：1.062×（LPIPS 0.041）→ s=1.00：1.202×</td><td>1.06–1.20×</td><td>Blackwell 稠密尾段去噪</td><td>官方（vllm-omni recipe 实测）<sup><a href="#r7">[7]</a></sup></td></tr>
+<tr><td>CFG 并行（cfg2×usp4，8 卡）</td><td>正负分支 2 卡拆分 + HSDP 分片</td><td>官方推荐部署；单卡 CFG 需 2× 前向 → 并行后 1×/卡</td><td>官方开源权重（需负提示）</td><td>官方（部署配方）<sup><a href="#r7">[7]</a></sup></td></tr>
+<tr><td>DMD 3 步蒸馏（相对 40 步）</td><td>40 步 → 固定 3 步</td><td>理论 ≈13×（少 37 步）</td><td>官方蒸馏权重</td><td>官方（代码常量）<sup><a href="#r1">[1]</a></sup></td></tr>
+<tr><td>Cache-DiT</td><td>去噪中重复块缓存（仓库目标 1.5–2×；未在本报告实测）</td><td>—</td><td>质量可损场景</td><td>官方（仓库缓存实现）<sup><a href="#r7">[7]</a></sup></td></tr>
+<tr><td>FP8 / MXFP8（bf16 → FP8）</td><td>显存减半、带宽减半</td><td>1.5–2×（社区与仓库工具）</td><td>大模型多卡/单卡</td><td>官方工具 + 社区权重<sup><a href="#r7">[7]</a></sup></td></tr>
+</table>
+<p>小结：Wan2.2-A14B 的去噪主循环计算受限（§3.1），端到端延迟以 DiT 步数与 CFG 为主；官方组合拳为 HSDP+USP+CFG 并行+VAE-PP+tiling（高分辨率/长视频更依赖 VAE 并行），配合 DMD 少步或 Skip-Softmax 进一步削延迟；显存侧以组件 offload / 流式 VAE 解码 / FP8 控制。</p>
+
+<h2 id="sec5">5. 参考文献</h2>
+
+<h4>官方资料（技术报告 → 模型卡 → 博客）</h4>
+<table>
+<tr><th>ID</th><th>条目</th></tr>
+<tr><td id="r1">[1]</td><td>Wan-AI，Wan2.2-T2V-A14B-Diffusers 模型卡（MoE 双专家说明、DMD 蒸馏、推理配方）：<a href="https://huggingface.co/Wan-AI/Wan2.2-T2V-A14B-Diffusers">https://huggingface.co/Wan-AI/Wan2.2-T2V-A14B-Diffusers</a></td></tr>
+<tr><td id="r2">[2]</td><td>Wan-AI，Wan2.2-I2V-A14B 模型卡（I2V 条件、image encoder、expand_timesteps 说明）：<a href="https://huggingface.co/Wan-AI/Wan2.2-I2V-A14B">https://huggingface.co/Wan-AI/Wan2.2-I2V-A14B</a></td></tr>
+<tr><td id="r3">[3]</td><td>Wan-AI，Wan2.2-TI2V-5B 模型卡（TI2V、高压缩 VAE 说明）：<a href="https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B">https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B</a></td></tr>
+<tr><td id="r4">[4]</td><td>Wan-AI，Wan 2.2 官方博客（能力/生态说明）：<a href="https://wan-ai.tech/blog/what-is-wan-2-2/en">https://wan-ai.tech/blog/what-is-wan-2-2/en</a></td></tr>
+<tr><td id="r5">[5]</td><td>Wan2.1 技术报告《Wan: Open and Advanced Large-Scale Video Generative Models》（3D-RoPE 等架构说明，Semantic Scholar 条目）：<a href="https://www.semanticscholar.org/paper/Wan%3A-Open-and-Advanced-Large-Scale-Video-Generative-Wang-Ai/8877e9a5bf473404c35b758faa76905c202f0f36">Semantic Scholar 页面</a>；官方 GitHub：<a href="https://github.com/Wan-Video/Wan2.1">github.com/Wan-Video/Wan2.1</a></td></tr>
+<tr><td id="r7">[7]</td><td>vllm-omni（代码与本文数据来源，diffusion/models/wan2_2、benchmarks/diffusion/performance_dashboard/wan_2_2_serving_performance.md、recipes/Wan-AI/Wan2.2-T2V.md）：<a href="https://github.com/vllm-project/vllm-omni">https://github.com/vllm-project/vllm-omni</a></td></tr>
+</table>
+
+<h4>底层技术论文</h4>
+<table>
+<tr><th>ID</th><th>条目</th></tr>
+<tr><td id="r8">[8]</td><td>RoFormer：Su et al., RoFormer: Enhanced Transformer with Rotary Position Embedding（RoPE）：<a href="https://arxiv.org/abs/2104.09864">arXiv:2104.09864</a></td></tr>
+<tr><td id="r9">[9]</td><td>FlashAttention：Dao et al., FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness：<a href="https://arxiv.org/abs/2205.14135">arXiv:2205.14135</a></td></tr>
+<tr><td id="r10">[10]</td><td>UniPC：Zhao et al., UniPC: A Unified Predictor-Corrector Framework for Fast Sampling of Diffusion Models（本模型默认调度器）：<a href="https://arxiv.org/abs/2302.04867">arXiv:2302.04867</a></td></tr>
+<tr><td id="r11">[11]</td><td>T5：Raffel et al., Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer（UMT5 同源相对位置编码）：<a href="https://arxiv.org/abs/1910.10683">arXiv:1910.10683</a></td></tr>
+<tr><td id="r12">[12]</td><td>wav2vec 2.0：Baevski et al., wav2vec 2.0: A Framework for Self-Supervised Learning of Speech Representations（S2V 音频前端）：<a href="https://arxiv.org/abs/2006.11477">arXiv:2006.11477</a></td></tr>
+</table>
+
+<h4>开源组件与文档</h4>
+<table>
+<tr><th>ID</th><th>条目</th></tr>
+<tr><td id="r13">[13]</td><td>HuggingFace diffusers，Wan2.2 双专家（transformer_2）支持 PR #12074：<a href="https://github.com/huggingface/diffusers/pull/12074">github.com/huggingface/diffusers/pull/12074</a></td></tr>
+<tr><td id="r14">[14]</td><td>google/umt5-xxl 文本编码器（HF transformers）：<a href="https://huggingface.co/google/umt5-xxl">https://huggingface.co/google/umt5-xxl</a></td></tr>
+</table>
+
+<p class="note">分析依据与免责：§0 线上能力信息来自官方模型卡/博客并标注；全部架构细节（模块、shape、dtype、并行/缓存/量化路径）以 <code>vllm-omni</code> 源码核实为准（代码路径行号已随文标注）。Wan2.1/2.2 官方文献中关于 3D-RoPE 频率切分等架构细节以官方技术资料为准，本报告深挖判定基于仓库内自定义 RoPE 模块（见 §2.3）。</p>
+
+<script src="mermaid.min.js"></script>
+<script>
+  if (window.mermaid) {
+    mermaid.initialize({
+      startOnLoad: true,
+      securityLevel: 'loose',
+      theme: 'default',
+      flowchart: { htmlLabels: true, curve: 'basis' }
+    });
+  } else {
+    document.documentElement.className = document.documentElement.className + ' no-mermaid';
+  }
+</script>
+
+</body>
+</html>

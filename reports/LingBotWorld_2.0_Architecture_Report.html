@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LingBot-World 2.0 架构分析报告 · 14B 因果块生成世界模型（causal-fast）</title>
+<style>
+  :root {
+    --fg: #1f2328; --muted: #57606a; --border: #d0d7de;
+    --accent: #1668dc; --bg: #f6f8fa; --panel: #ffffff;
+    --core: #d93025; --key: #1668dc; --aux: #6e7781;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    margin: 0; background: var(--bg); color: var(--fg); line-height: 1.65;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 20px 80px; }
+  h1 { font-size: 26px; margin: 8px 0 4px; line-height: 1.35; }
+  .subtitle { color: var(--muted); font-size: 14px; margin-bottom: 20px; }
+  .subtitle b { color: var(--fg); }
+  .toc {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 16px 22px; margin: 18px 0 30px;
+  }
+  .toc h2 { margin: 0 0 10px; font-size: 15px; }
+  .toc ol { margin: 0; padding-left: 22px; }
+  .toc a { color: var(--accent); text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
+  h2.sec {
+    font-size: 21px; border-bottom: 2px solid var(--border);
+    padding-bottom: 6px; margin-top: 44px;
+  }
+  h3 { font-size: 16px; margin-top: 28px; }
+  h4 { font-size: 14.5px; margin-top: 20px; color: #24292f; }
+  table {
+    border-collapse: collapse; width: 100%; margin: 12px 0 20px;
+    font-size: 13px; background: var(--panel);
+  }
+  th, td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #f0f3f6; font-weight: 600; }
+  code {
+    background: #eff1f3; border-radius: 4px; padding: 1px 5px;
+    font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px;
+  }
+  .mermaid { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin: 14px 0 6px; overflow-x: auto; text-align: center; }
+  .diag-cap { font-size: 13px; color: var(--muted); margin: 6px 0 4px; }
+  .code-path { font-size: 12.5px; color: var(--muted); margin: 4px 0 10px; }
+  .note {
+    background: #fff8c5; border: 1px solid #d4a72c; border-radius: 6px;
+    padding: 8px 12px; font-size: 13px; margin: 10px 0;
+  }
+  .refs { font-size: 13.5px; }
+  .refs li { margin-bottom: 6px; }
+  sup a { color: var(--accent); text-decoration: none; font-size: 11px; }
+  .tag { display: inline-block; font-size: 11px; border-radius: 4px; padding: 0 6px; margin-right: 4px; }
+  .tag-official { background: #dafbe1; color: #1a7f37; }
+  .tag-community { background: #ffebe9; color: #cf222e; }
+  .tag-est { background: #fff1e5; color: #bc4c00; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>LingBot-World 2.0 架构分析报告</h1>
+<div class="subtitle">
+  <b>14B 因果块生成（block-causal AR + 4 步 DMD）世界模型 · causal-fast</b> · dim 5120 / 40 头 / head_dim 128 / 40 层 / ffn 13824 ·
+  文本 UMT5-XXL（text_dim 4096）· Wan VAE 16ch（时空 4×8×8，潜帧/像素 1:4）· 480×832 · 相机 Plücker 条件（6 通道 / 每像素，pixel-unshuffle×8）·
+  核心变化：因果视频自注意力 + sink/滑窗 KV（sink 9 帧 / 块 3 潜帧 / 窗口 18 帧）、4 步 DMD 蒸馏采样、单块干净 x0 提交 KV、可交互世界滚动生成
+</div>
+
+<div class="toc">
+  <h2>目录</h2>
+  <ol>
+    <li><a href="#sec0">0. 模型介绍</a></li>
+    <li><a href="#sec1">1. 整体架构</a></li>
+    <li><a href="#sec2">2. 关键模块</a></li>
+    <li><a href="#sec3">3. 推理优化</a></li>
+    <li><a href="#sec4">4. 性能与加速数据</a></li>
+    <li><a href="#sec5">5. 参考文献</a></li>
+  </ol>
+</div>
+
+<!-- ==================== §0 ==================== -->
+<h2 class="sec" id="sec0">0. 模型介绍</h2>
+<p>
+LingBot-World 2.0（别名 Infinity）是蚂蚁集团灵波团队（Robbyant）开源的<strong>实时交互世界模型</strong>：上传首帧图像后，模型在文本、相机轨迹（或 WASD/IJKL 键控）与事件指令的持续驱动下，按因果时间顺序<strong>无限续写</strong>视频世界状态，官方演示上限 720p/60 FPS<sup><a href="#ref6">[6]</a></sup><sup><a href="#ref5">[5]</a></sup>。本报告分析 vLLM-Omni 集成所针对的公开权重 <code>lingbot-world-v2-14b-causal-fast-diffusers</code>：dense 14B 级 DiT（代码核算主干 ≈14.05B，含相机条件分支全模型 ≈18.5B，估算口径见 §2.1），40 层 / dim 5120 / 40 头，复用 Wan2.x VAE 与 UMT5-XXL 编码器，把<strong>双向视频扩散改成「块级因果」</strong>——每 3 个潜帧一块整体去噪（DMD 4 步），仅先前已提交块进入 KV，sink+滑窗让长滚动不随历史线性增长<sup><a href="#ref1">[1]</a></sup>。核心变化：① 视频主干因果化并配块级 KV 缓存；② 一致性 + 分布匹配蒸馏（DMD）4 步采样；③ 相机/动作/文本事件多路交互条件<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref5">[5]</a></sup><sup><a href="#ref7">[7]</a></sup>。
+</p>
+
+<h4>输入规格与序列长度（以 480×832、33 帧、I2V 离线为例）</h4>
+<table>
+  <tr><th>输入</th><th>shape（name: [dims] (values)）</th><th>说明</th></tr>
+  <tr><td>首帧图像</td><td><code>img: [1,3,33,480,832]（仅第 0 帧非零）</code></td><td>经 Wan VAE 编码为首帧潜条件（其余帧为 0，便于时间掩码）</td></tr>
+  <tr><td>图像潜条件</td><td><code>img_latent: [1,16,9,60,104]</code></td><td>VAE 时空 4×8×8：F'=(33-1)//4+1=9，H'=60，W'=104</td></tr>
+  <tr><td>时间掩码</td><td><code>mask: [1,4,9,60,104]（仅第 0 潜帧 =1）</code></td><td>4 通道 = VAE 时间下采样因子，标记“首帧已给定”</td></tr>
+  <tr><td>扩散条件（通道拼接）</td><td><code>condition: [1,20,9,60,104]</code></td><td>mask 4 + img_latent 16 = 20 通道</td></tr>
+  <tr><td>文本</td><td><code>ids: [1,512]</code></td><td>UMT5 分词器，max_sequence_length=512，padding 到定长</td></tr>
+  <tr><td>文本编码</td><td><code>text: [1,512,4096]</code></td><td>UMT5 encoder 输出（text_dim=4096，mask 后乘掩码）</td></tr>
+  <tr><td>相机轨迹（离线路）</td><td><code>poses: [F,4,4], intrinsics: [F,4]</code></td><td>≥num_frames 的 C2W 位姿 + fx,fy,cx,cy；重采样到 9 潜帧</td></tr>
+  <tr><td>单块模型输入（3 潜帧）</td><td><code>x_in: [1,36,3,60,104]</code></td><td>x_t(16) + condition(20)；patch(1,2,2) 后 L = 3×30×52 = 4680 tokens</td></tr>
+  <tr><td>输出视频</td><td><code>video: [1,3,33,480,832]</code></td><td>逐块生成的 x0 拼接后 VAE 解码，clamp [-1,1] fp32</td></tr>
+</table>
+
+<!-- ==================== §1 ==================== -->
+<h2 class="sec" id="sec1">1. 整体架构</h2>
+
+<p>
+从工程视角，用户给定的 <code>model_executor/models/lingbot_world/</code> 目录只含<strong>服务拓扑注册</strong>：<code>LINGBOT_WORLD_PIPELINE</code> 把 <code>model_type=lingbot_world</code> 映射到单级 diffusion 管线 <code>LingBotWorldCausalDMDPipeline</code>（model_arch 同名）<sup><a href="#ref8">[8]</a></sup>；真正可加载、可执行、与 checkpoint 对齐的实现位于
+<code>vllm_omni/diffusion/models/lingbot_world/</code>（transformer / dmd_block / pipeline / camera / actions）<sup><a href="#ref8">[8]</a></sup>。以下分析以该实现为准。
+</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    IMG["source_image"] -->|"img: [1,3,33,480,832] (frame0)"| VAE["VAE_encode"]
+    VAE -->|"img_latent: [1,16,9,60,104]"| NORM["latent_norm"]
+    MSK["temporal_mask"] -->|"mask: [1,4,9,60,104]"| COND["concat_condition"]
+    NORM -->|"img_n: [1,16,9,60,104]"| COND
+    COND -->|"condition: [1,20,9,60,104]"| SLICE["slice_block"]
+    TXT["prompt"] -->|"ids: [1,512]"| UM["UMT5XXL_encoder"]
+    UM -->|"text: [1,512,4096]"| TE["text_embedding"]
+    CAM["camera_trajectory"] -->|"poses [F,4,4] intr [F,4]"| PLU["build_plucker_embedding"]
+    PLU -->|"cam_px: [F,6,480,832]"| FOLD["pixel_unshuffle"]
+    FOLD -->|"cam_fold: [1,384,9,60,104]"| CSL["slice_camera"]
+
+    Z["noise_x_t"] -->|"x_t: [1,16,3,60,104]"| CAT["concat_x_t_cond"]
+    SLICE -->|"condition: [1,20,3,60,104]"| CAT
+    CAT -->|"x_in: [1,36,3,60,104]"| PE["patch_embedding"]
+    PE -->|"x: [1,4680,5120]"| TR["CausalLingBotWorldTransformer3DModel"]
+    TE -.->|"ctx: [1,512,5120]"| TR
+    CSL -.->|"cam_tok: [1,384,3,60,104]"| TR
+    TR -->|"h: [1,4680,5120]"| HD["head_unpatchify"]
+    HD -->|"flow: [1,16,3,60,104]"| X0["x0_estimate"]
+    X0 -->|"x0: [1,16,3,60,104]"| RN["renoise"]
+    RN -.->|"loop 4 DMD steps"| CAT
+    X0 -->|"clean x0 5th call"| KV["commit_block_kv"]
+    KV -.->|"key value cache"| TR
+    KV -->|"all latent blocks"| CAT2["concat_blocks"]
+    CAT2 -->|"z: [1,16,9,60,104]"| DN["denorm_decode"]
+    DN -->|"video: [1,3,33,480,832]"| OUT["video"]
+    class TR core;
+    class VAE,UM,PE,HD,DN key;
+    class IMG,TXT,CAM,MSK,NORM,COND,SLICE,TE,PLU,FOLD,CSL,Z,CAT,X0,RN,KV,CAT2,OUT aux;
+</div>
+<div class="diag-cap">图 1：LingBot-World 2.0（vLLM-Omni 集成，I2V 离线 33 帧）端到端数据流。主脊 = 单 AR 块的 DMD 采样（4 次 probe + 第 5 次干净 x0 KV 提交），块间循环推进 start_frame；虚线 = 条件/缓存旁路。图内仅含英文算子名与 shape；dtype 见下表。</div>
+
+<table>
+  <tr><th colspan="3">算子变量（图 1）</th></tr>
+  <tr><td>VAE_encode</td><td>(z_ch) 16, (temporal) 4, (spatial) 8</td><td>DistributedAutoencoderKLWan；sample_mode="argmax"</td></tr>
+  <tr><td>latent_norm</td><td>(mean/std) vae.config.latents_mean/std</td><td>编码后 (z-mean)/std；解码前反归一化</td></tr>
+  <tr><td>patch_embedding</td><td>(patch) (1,2,2), (in) 36, (out) 5120</td><td>Conv3d，stride=patch → 30×52 tokens/帧</td></tr>
+  <tr><td>head+unpatchify</td><td>Linear 5120 → 16×4=64</td><td>_LingBotHead（2 通道时间调制）+ reshape/einsum 还原 5D</td></tr>
+  <tr><td>DMD</td><td>(steps) 4, 见 §2.5</td><td>probe 不写 KV；仅干净 x0 提交 KV</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>img_latent / condition</td><td>[1,16|20,9|3,60,104]</td><td>VAE 编码 fp32 → latent_norm → cast bf16</td></tr>
+  <tr><td>text</td><td>[1,512,4096]</td><td>bf16（与 transformer dtype 一致）</td></tr>
+  <tr><td>x（主计算）</td><td>[1,4680,5120]</td><td>bf16；norm/modulation 路径 fp32</td></tr>
+  <tr><td>flow / x0</td><td>[1,16,3,60,104]</td><td>flow bf16（transformer 输出）→ x0 反演 fp32；VAE 输入 bf16、解码输出 fp32 clamp [-1,1]</td></tr>
+</table>
+
+<h3>1.1 统一命名规格</h3>
+<p>
+维度符号：B=batch(=1)，T=文本长度(≤512)，C=隐藏维(5120)，F=像素帧 / F'=潜帧，H/W=像素高宽(480/832)，
+H'/W'=潜帧高宽(60/104)，S=注意力序列长度(单块 4680，KV 视角 ≤28080)，N=注意力头数(40)，D=head_dim(128)，
+F_p=块潜帧数(3)。边标签统一写作 <code>name: [dims] (values)</code>，dtype 一律入规格表。
+</p>
+
+<h3>1.2 全局规格表</h3>
+<table>
+  <tr><th>维度</th><th>LingBot-World 2.0（14B causal-fast，vLLM-Omni 集成口径）</th></tr>
+  <tr><td>参数量级</td><td>官方命名 14B；代码核算：主干（self/cross attn + FFN 40 层）≈14.05B，+ 相机条件分支 ≈18.5B（含 bias，估算）<span class="tag tag-est">估算</span></td></tr>
+  <tr><td>生成范式</td><td>I2V 交互世界模型；块级因果（block-causal）自回归潜帧块 + 块内 DMD 联合去噪</td></tr>
+  <tr><td>主干配置</td><td>dim=40×128=5120；head=40（MHA，TP 切头）；ffn=13824；L=40；patch(1,2,2)；in 36 / out 16</td></tr>
+  <tr><td>文本编码器</td><td>UMT5 编码器（checkpoint 内置；text_dim 4096，Wan 系 UMT5-XXL 同规格，二手口径）<span class="tag tag-community">二手</span></td></tr>
+  <tr><td>VAE</td><td>Wan AutoencoderKL（16ch；时间×4、空间×8×8；latents_mean/std 归一化）</td></tr>
+  <tr><td>分辨率 / 帧数</td><td>≤480×832（max pixel 399360）；像素帧 = 9+12k 且 ≤117（潜帧数=(F-1)//4+1 按 3 整除为块）</td></tr>
+  <tr><td>采样</td><td>4 步 DMD：训练 σ 格 {1, .75, .5, .25} × flow_shift（默认 5.0）扭曲 → 每块 4 probe + 1 commit</td></tr>
+  <tr><td>CFG</td><td>无（无 classifier-free guidance 路径）</td></tr>
+  <tr><td>注意力 / KV</td><td>块因果 + 全可见窗口内无 mask；sink 9 帧常驻 + 滚动窗口 18 帧容量；文本 K/V 每请求投影一次复用</td></tr>
+  <tr><td>精度</td><td>主计算 bf16（部署 dtype=bfloat16）；时间/调制/norm/噪声/VAE IO fp32</td></tr>
+</table>
+
+<h3>1.3 Shape 核算表（480×832，33 像素帧）</h3>
+<table>
+  <tr><th>阶段</th><th>公式</th><th>shape（values）</th></tr>
+  <tr><td>潜帧数</td><td>F' = (F-1)//4+1</td><td>33 → 9 潜帧</td></tr>
+  <tr><td>潜空间</td><td>H'=480//8=60, W'=832//8=104</td><td>[1,16,9,60,104]</td></tr>
+  <tr><td>patch 后</td><td>网格 (60//2)×(104//2)=30×52 / 帧</td><td>tokens/帧=1560</td></tr>
+  <tr><td>AR 块</td><td>3 潜帧/块 × 1560</td><td>单块 L = 4680；9 潜帧 = 3 块</td></tr>
+  <tr><td>KV 上限</td><td>窗口 18 帧 × 1560</td><td>max_tokens/layer = 28080</td></tr>
+  <tr><td>模型输入/输出</td><td>36 → 16 通道 flow</td><td>[1,36,3,60,104] → [1,16,3,60,104]</td></tr>
+  <tr><td>VAE 解码</td><td>(9-1)*4+1</td><td>33 像素帧 [1,3,33,480,832]</td></tr>
+</table>
+
+<!-- ==================== §2 ==================== -->
+<h2 class="sec" id="sec2">2. 关键模块</h2>
+
+<h3>2.1 视频主干（CausalLingBotWorldTransformer3DModel）</h3>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    XI["x_in"] -->|"x_in: [B,36,Fp,Hp,Wp] (1,36,3,60,104)"| PE["patch_embedding"]
+    PE -->|"x: [1,4680,5120]"| TMB["time_embedding"]
+    TMB -.->|"e_t: [B,3,5120]"| BL
+    CM["camera_tokens"] -.->|"cam_tok: [1,4680,5120]"| BL
+    TX["text_ctx"] -.->|"ctx: [1,512,5120]"| BL
+    PE --> BL
+    BL["CausalLingBotWorldTransformer3DModel"] -->|"h: [1,4680,5120]"| HD["_LingBotHead"]
+    HD -->|"logits: [1,4680,64]"| UP["_unpatchify"]
+    UP -->|"flow: [1,16,3,60,104]"| FL["flow"]
+    class BL core;
+    class PE,HD,UP key;
+    class XI,TMB,CM,TX,FL aux;
+</div>
+<div class="diag-cap">图 2：主干容器总览（patchify → 40 层块 → head → unpatchify）。时间嵌入、文本条件、相机 token 均为旁路虚线；容器内部结构见图 3。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/lingbot_world/transformer.py:675</code>（CausalLingBotWorldTransformer3DModel）· <code>transformer.py:1063</code>（forward）· <code>transformer.py:764</code>（patch_embedding）</p>
+<table>
+  <tr><th colspan="3">算子变量（图 2）</th></tr>
+  <tr><td>patch_embedding</td><td>(patch) (1,2,2), (in) 36, (out) 5120</td><td>Conv3dLayer；不裁块首尾（非窗口化卷积）</td></tr>
+  <tr><td>time_embedding</td><td>(freq_dim) 256 → (dim) 5120</td><td>sinusoidal(base 10000) → Linear+SiLU+Linear；随后 time_projection → Linear 5120→30720 并 split (6, dim)</td></tr>
+  <tr><td>text 路径</td><td>Linear 4096→5120 + GELU + Linear 5120→5120</td><td>投影一次/请求，供各层 cross-attn 复用</td></tr>
+  <tr><td>相机路径</td><td>patch embed in_features=384·4=1536 → 5120</td><td>另有 c2ws 2×Linear+SiLU+残差（stiff 注入）</td></tr>
+  <tr><td>blocks</td><td>(num_layers) 40</td><td>每块结构见图 3</td></tr>
+  <tr><td>head</td><td>Linear 5120→16·(1·2·2)=64 + 2 通道调制</td><td>先 norm + (1+scale)·x+shift，再 linear；unpatchify 还原 [B,16,F',H',W']</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x / h / ctx</td><td>[1,4680,5120] / [1,512,5120]</td><td>bf16</td></tr>
+  <tr><td>e_t（时间嵌入+调制）</td><td>[1,3,5120] / 投影后 6×5120</td><td>fp32 关键路径（.float() 计算后回 bf16）</td></tr>
+  <tr><td>RoPE cos/sin</td><td>每 token [64]（半 head_dim）</td><td>fp32 预计算 buffer</td></tr>
+</table>
+
+<h3>2.2 核心解码层（LingBotAttentionBlock ×40）</h3>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    H["hidden"] --> N1["norm1"]
+    M["timestep_modulation"] -.->|"e6: [B,3,6,5120]"| N1
+    N1 -->|"x_n: [1,4680,5120]"| SA["self_attn"]
+    SA -->|"sa_out: [1,4680,5120]"| G1["gate_msa"]
+    G1 -->|"h1: [1,4680,5120]"| CI["cam_scale_shift"]
+    CC["camera_hidden"] -.->|"cam: [1,4680,5120]"| CI
+    CI -->|"h2: [1,4680,5120]"| N3["norm3"]
+    N3 -->|"x_c: [1,4680,5120]"| CA["cross_attn"]
+    TX["text_ctx"] -.->|"ctx: [1,512,5120]"| CA
+    CA -->|"ca_out: [1,4680,5120]"| ADD["residual_add"]
+    ADD -->|"h3: [1,4680,5120]"| N2["norm2"]
+    M -.->|"e6_ffn: [B,3,6,5120]"| N2
+    N2 -->|"x_f: [1,4680,5120]"| FFN["ffn"]
+    FFN -->|"ffn_out: [1,4680,5120]"| G2["gate_ffn"]
+    G2 -->|"h_out: [1,4680,5120]"| O["out"]
+    class SA,CA,FFN core;
+    class N1,N3,N2,G1,G2,ADD key;
+    class H,M,CC,TX,CI,O aux;
+</div>
+<div class="diag-cap">图 3：LingBotAttentionBlock 单层分解（×40）。6 通道时间调制 split 为 MSA/FFN 各自的 shift/scale/gate（逐潜帧调制），相机 scale/shift 在 self-attn 之后、cross-attn 之前注入；cross-attn 无 RoPE。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/lingbot_world/transformer.py:458</code>（LingBotAttentionBlock）· <code>transformer.py:528</code>（forward）</p>
+<table>
+  <tr><th colspan="3">算子变量（图 3）</th></tr>
+  <tr><td>modulation</td><td>(channels) 6 = shift_msa, scale_msa, gate_msa, shift_ffn, scale_ffn, gate_ffn</td><td>每层可学习 (1,6,dim) + 时间投影 [B,F_p,6,dim]，逐潜帧广播到该帧全部 token</td></tr>
+  <tr><td>norm1/norm2</td><td>LayerNorm(elementwise_affine=False)，fp32</td><td>调制公式：norm(x)·(1+scale)+shift；输出 * gate 后残差相加</td></tr>
+  <tr><td>cam 注入</td><td>cam_injector1 Linear→SiLU→cam_injector2 Linear（Column/Row）+ 残差 → cam_scale/cam_shift Linear</td><td>h2 = (1+cam_scale)·h1 + cam_shift（token 级）</td></tr>
+  <tr><td>self_attn</td><td>(heads) 40, (head_dim) 128</td><td>QKV 融合 ColumnParallel + QK RMSNorm + RoPE + FA；细节见图 4</td></tr>
+  <tr><td>cross_attn</td><td>(heads) 40, (text len) ≤512</td><td>norm3 后 q；k/v 每请求每层投影一次并缓存复用</td></tr>
+  <tr><td>ffn</td><td>(in) 5120 → (ffn) 13824 → 5120, (act) GELU(tanh)</td><td>Column→GELU→Row（均带 bias）</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>h 各阶段</td><td>[1,4680,5120]</td><td>bf16；LayerNorm/modulation 内部 fp32</td></tr>
+  <tr><td>调制通道</td><td>[1,F_p,6,5120]</td><td>fp32</td></tr>
+  <tr><td>cam / ctx</td><td>[1,4680,5120] / [1,512,5120]</td><td>bf16</td></tr>
+</table>
+
+<h3>2.3 自注意力内部与注意力掩码（LingBotSelfAttention）</h3>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x_norm"] -->|"x: [B,S,C] (1,4680,5120)"| QKV["qkv_proj"]
+    QKV -->|"qkv: [B,S,15360] (TP split)"| SP["split_heads"]
+    SP -->|"q: [B,S,N,D] (1,4680,40,128)"| QN["q_norm"]
+    SP -->|"k: [B,S,N,D] (1,4680,40,128)"| KN["k_norm"]
+    QN -->|"q_n: [1,4680,40,128]"| ROT["RoPE_3D"]
+    KN -->|"k_n: [1,4680,40,128]"| ROT
+    ROT -->|"q k rotated"| ATTN["flash_attn"]
+    SP -->|"v: [1,4680,40,128]"| ATTN
+    KV["AR_cache"] -.->|"kv visible"| ATTN
+    ATTN -->|"attn: [1,4680,40,128]"| O["o_proj"]
+    O -->|"sa_out: [1,4680,5120]"| G["gate_msa"]
+    class ATTN core;
+    class QKV,O key;
+    class X,SP,QN,KN,ROT,KV,G aux;
+</div>
+<div class="diag-cap">图 4：自注意力内部。QKV 融合线性（TP 切头）→ Q/K 跨头 RMSNorm → 3D RoPE → 非因果 FlashAttention（causal=False，可见范围由 KV 内容决定）→ O 投影。RoPE_3D 为旁路侧节点。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/lingbot_world/transformer.py:130</code>（LingBotSelfAttention）· <code>transformer.py:184</code>（_update_cache，sink/滑窗逻辑）· <code>vllm-omni/vllm_omni/experimental/ar_diffusion/kv_cache/paged_attention.py:376</code>（ar_diffusion_paged_attention）</p>
+<table>
+  <tr><th colspan="3">算子变量（图 4）</th></tr>
+  <tr><td>QKVParallelLinear</td><td>(in) 5120, (out) 3×40×128=15360</td><td>bias=True；checkpoint q/k/v 三张权重加载时 fused 进一个参数</td></tr>
+  <tr><td>norm_q/norm_k</td><td>(mode) rms_norm_across_heads, (eps) 1e-6</td><td>跨全部（TP 本地）head 维度归约，weight 按 TP 切分加载</td></tr>
+  <tr><td>RoPE_3D</td><td>(θ) 10000, (split) temporal 44 / height 42 / width 42 维（半头表 → 每 token 64 值）</td><td>轴向频率表 max 1024；temporal=绝对潜帧（start_frame 起），h/w=每帧局部网格；仅作用 q/k；fp32 预计算</td></tr>
+  <tr><td>Attention</td><td>(causal) False, (scale) head_dim^-0.5</td><td>qkv_layout BSND；skip_sequence_parallel=True；可见 KV 由缓存内容（非 mask）决定</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>q/k/v</td><td>[1,S,40,128]</td><td>bf16（RoPE 前 fp32 归一化）</td></tr>
+  <tr><td>cos/sin</td><td>[S,64] fp32</td><td>axis 表 concat：t 22 + h 21 + w 21 值</td></tr>
+  <tr><td>kv cache</td><td>[1,≤28080,40,128] ×2</td><td>bf16（fp32 无）；direct 路径 contiguous，realtime 路径 vLLM paged</td></tr>
+</table>
+
+<h4>注意力掩码：块级因果（无 4D bool mask，靠 KV 可见性实现）</h4>
+<p>
+本模型刻意不使用三角/4D 掩码：<code>causal=False</code>，而是在“哪些块已提交进 KV”层面实现因果。
+可见 KV = <strong>sink 帧（前 9 帧常驻）+ 滚动窗口（容量 18 帧，drop 最旧局部 token）+ 当前块（3 潜帧，probe 时以临时/scratch 块可见）</strong><sup><a href="#ref8">[8]</a></sup>。
+关键规则：<strong>4 次 DMD probe 一律 update_cache=False，绝不写 KV；只有该块干净 x0（第 5 次调用，timestep=0）才 commit 进缓存</strong>——因此历史 KV 里只有已收敛的干净帧，噪声中间态不会污染未来块的条件。掩码变体：
+</p>
+<table>
+  <tr><th>模式</th><th>KV 形态</th><th>可见范围</th><th>代码位</th></tr>
+  <tr><td>离线/直接回放</td><td>request-local contiguous（allocate_cache）</td><td>sink+局部窗口+当前块，CPU 亦可用 SDPA</td><td>pipeline.forward → _update_cache</td></tr>
+  <tr><td>realtime tick（已弃用）</td><td>ARDiffusionEngine paged KV（session 绑定）</td><td>同窗口；commit 后 state.commit_paged_context</td><td>dmd_block.commit_block_kv</td></tr>
+  <tr><td>stepwise 流式</td><td>paged KV + 每 4 步后 commit（post_decode）</td><td>同窗口；跨请求保留 session KV</td><td>pipeline.denoise_step / post_decode</td></tr>
+  <tr><td>CFG</td><td>—</td><td>无（不生成 uncond 分支）</td><td>—</td></tr>
+</table>
+
+<h3>2.4 交叉注意力与文本条件（LingBotCrossAttention）</h3>
+<p>
+cross-attn 在每层对<strong>文本投影后的 ctx（≤512 token）</strong>做 MHA：q=norm_q(Linear_q(h))，k/v 首次出现时由 ctx 投影（norm_k + v 线性）并写入请求级缓存 <code>LingBotAttentionCache</code>，此后每个 DMD 步与每个 AR 块直接复用该层文本 K/V（见 <code>_ar_text_caches</code>，realtime 路径文本 K/V 存于 AR KV state 的 text branch，最长 512）<sup><a href="#ref8">[8]</a></sup>。
+</p>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/lingbot_world/transformer.py:353</code>（LingBotCrossAttention）· <code>pipeline.py:943</code>（_ar_text_caches）· <code>pipeline.py:1056</code>（encode_prompt）</p>
+
+<h3>2.5 因果 DMD 块采样器（LingBotDMDBlockRunner）</h3>
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    Z["noise_latents"] -->|"x_t: [1,16,3,60,104]"| LOOP["probe_step"]
+    COND["condition"] -.->|"cond: [1,20,3,60,104]"| LOOP
+    CM["camera"] -.->|"cam: [1,384,3,60,104]"| LOOP
+    TXT["text"] -.->|"ctx: [1,512,5120]"| LOOP
+    LOOP -->|"flow_pred: [1,16,3,60,104]"| TR["apply_transition"]
+    TR -->|"x0: [1,16,3,60,104]"| REN["renoise"]
+    REN -->|"x_t next: [1,16,3,60,104]"| LOOP
+    TR -->|"final x0 clean"| COMM["commit_block_kv"]
+    COMM -->|"kv update True"| KV["cache"]
+    KV -->|"clean block kv"| NXT["next_AR_block"]
+    class LOOP,TR core;
+    class COMM,KV key;
+    class Z,COND,REN,NXT aux;
+</div>
+<div class="diag-cap">图 5：一个 AR 块的 DMD 采样器（请求模式 generate_block）。每块 = 4 次 probe（不写 KV）+ 1 次干净 x0 提交；stepwise 模式把 probe/transition/commit 拆到 denoise_step/step_scheduler/post_decode，数学共用本类。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/lingbot_world/dmd_block.py:48</code>（LingBotDMDBlockRunner）· <code>dmd_block.py:100</code>（probe_step）· <code>dmd_block.py:141</code>（apply_transition）· <code>dmd_block.py:165</code>（commit_block_kv）· <code>pipeline.py:160</code>（_build_shifted_flow_schedule）</p>
+<table>
+  <tr><th colspan="3">算子变量（图 5）</th></tr>
+  <tr><td>训练 σ 格</td><td>LINGBOT_DMD_TIMESTEPS = (1000, 750, 500, 250)/1000</td><td>flow_shift（默认 5.0）扭曲：σ'=shift·σ/((1-σ)+shift·σ)，timestep=σ'·1000</td></tr>
+  <tr><td>flow 反演</td><td>x0 = x_t − σ · flow_pred</td><td>flow matching 参数化（预测速度场）</td></tr>
+  <tr><td>再噪声</td><td>x_next = (1−σ_next)·x0 + σ_next·noise</td><td>中间步保留随机性；末步（next_sigma=None）直接返回 x0</td></tr>
+  <tr><td>commit</td><td>timestep=0, update_cache=True</td><td>第 5 次 transformer 调用，仅此写 KV</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>latents / x0 / noise</td><td>[1,16,3,60,104]</td><td>fp32（randn_tensor fp32，float() 计算）</td></tr>
+  <tr><td>flow_pred</td><td>[1,16,3,60,104]</td><td>bf16 输出 → fp32 反演</td></tr>
+</table>
+
+<h3>2.6 相机条件（Plücker 嵌入 + 相机注入）与动作</h3>
+<p>
+相机以<strong>每像素 6 通道 Plücker 光线（ray origin 3 + direction 3）</strong>编码：C2W 位姿先转“相对首帧 + 帧间差分 + 平移归一化”，按内参做针孔反投影得单位方向，再 fold 到潜网格——pixel_unshuffle(8) 把 [F,6,480,832] 变 [1,384,9,60,104]<sup><a href="#ref8">[8]</a></sup>。该 384 通道相机张量与视频同步 patch，并在<strong>每个注意力块</strong>经 cam_injector(Linear-SiLU-Linear+残差)→cam_scale/cam_shift 做 token 级仿射调制（图 3 的 cam_scale/cam_shift）。WASD/IJKL 键控由 <code>integrate_lingbot_camera_actions</code> 积分成 C2W 位姿（0.05 平移/帧、pitch 4°、yaw 6°、focal 500 参考系）<sup><a href="#ref8">[8]</a></sup>。
+</p>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/lingbot_world/camera.py:417</code>（build_plucker_embedding）· <code>actions.py:274</code>（integrate_lingbot_camera_actions）· <code>pipeline.py:867</code>（_prepare_camera）· <code>transformer.py:770</code>（patch_embedding_wancamctrl / c2ws）</p>
+<table>
+  <tr><th colspan="3">相机条件变量</th></tr>
+  <tr><td>嵌入</td><td>(通道) 6/像素, (fold) 8 → 384 通道/潜帧</td><td>origin = c2w 平移；direction = R·(像素反投影方向)，fp32 计算</td></tr>
+  <tr><td>patch</td><td>in_features = 384·4 = 1536 → 5120</td><td>_LingBotCameraPatchEmbedding（Linear 等价 Conv3d 序）</td></tr>
+  <tr><td>块内注入</td><td>每块 4 个 Linear（injector1/2、scale、shift）</td><td>h2=(1+scale)·h1+shift，token 级</td></tr>
+  <tr><td>动作键</td><td>W/A/S/D（平移）、I/J/K/L（俯仰/偏航）</td><td>frames_per_block=3 帧 → 每潜帧一组键态</td></tr>
+</table>
+
+<!-- ==================== §3 ==================== -->
+<h2 class="sec" id="sec3">3. 推理优化</h2>
+
+<h3>3.1 计算量与计算强度</h3>
+<p>示例：480×832、33 像素帧 → 9 潜帧 → 3 个 AR 块；单块 S_q=4680，块 0/1/2 的可见 KV 分别为 4680/9360/14040 tokens（33 帧未达 18 帧窗口上限）。每块 5 次 transformer 调用（4 probe + 1 commit）。按模块核算（单层、bf16、B=1）：</p>
+<table>
+  <tr><th>模块（对照图 3/图 4）</th><th>算子 FLOPs（单层）</th><th>值（块 2，S_kv=14040）</th></tr>
+  <tr><td>LingBotSelfAttention 投影</td><td>QKV 融合 6·S·C² + O 2·S·C² = 8·S_q·C²</td><td>≈9.81e11（23%）</td></tr>
+  <tr><td>LingBotSelfAttention QK·V</td><td>4·N·S_q·S_kv·D</td><td>≈1.35e12（32%，块 0 仅 4.5e11）</td></tr>
+  <tr><td>LingBotCrossAttention</td><td>q/o 投影 + 文本 k/v + 4·N·S_q·T·D</td><td>≈5.9e11（14%，T≤512）</td></tr>
+  <tr><td>ffn</td><td>4·S_q·C·ffn</td><td>≈1.33e12（31%）</td></tr>
+  <tr><td>norm/RoPE/调制/cam/head</td><td>≈2·S·C 级向量算子</td><td>&lt;1%</td></tr>
+</table>
+<p>单层合计 ≈4.2e12（块 2）→ 40 层单前向 ≈1.70e14（块 0≈1.34e14、块 1≈1.52e14）→ 3 块×5 前向 ≈<strong>2.28e15 FLOPs / 33 帧视频</strong>。注意力随 KV 增长占主导（块 2 ≈32%），长滚动（达窗口 18 帧、S_kv=28080）时注意力占比继续上升；文本交叉注意力因 T=512 恒定且 k/v 复用，占比小。CFG_mult=1（无 CFG）。<br>
+<strong>计算强度</strong>：GEMM 权重复用 ≈2·S_q/2B ≈ 4680 FLOPs/B（H100 机器平衡 ≈295，950PR 参考见下），远高于平衡点 → <strong>计算受限</strong>；故优化重点是降 FLOPs（少步蒸馏、窗口 KV 缩 S_kv、bf16 主算）。</p>
+
+<h4>昇腾 950 系列性能预估（理论口径，不含 kernel 启动/调度器/IO，实际 ×1.2–1.5）</h4>
+<table>
+  <tr><th>项</th><th>950PR（主：FP16 cube≈445T / vector≈55T，128GB @1.6TB/s）</th><th>950DT（对照：cube≈432.6T / vec≈54T，96GB @4.0TB/s）</th></tr>
+  <tr><td>33 帧全量 cube FLOPs</td><td colspan="2">≈2.28e15</td></tr>
+  <tr><td>T_cube</td><td>≈5.12 s</td><td>≈5.27 s</td></tr>
+  <tr><td>M_vec（模板口径：34·S·C+6·S·ffn/层 ×40 层 ×15 前向 ×2B）</td><td>≈1.44 TB → T_vec ≈0.90 s（η=1）~1.13 s（η=0.8）</td><td>≈0.36 s（η=1）</td></tr>
+  <tr><td>未融合串行</td><td>≈6.02–6.25 s</td><td>≈5.63 s</td></tr>
+  <tr><td>融合掩盖后</td><td>≈5.12 s（加速 ≈1.18–1.22×）</td><td>≈5.27 s（≈1.07×）</td></tr>
+  <tr><td>单块 cube（5 前向）</td><td>≈1.5 s（块 0）→ ≈1.9 s（块 2，随 KV 增长）</td><td>≈1.55 s → ≈1.96 s</td></tr>
+</table>
+<p class="note">理论值不含 VAE/UMT5/IO 与 CUDA Graph 调度，服务化实测需另测（官方 60 FPS 属未公开生产栈指标<sup><a href="#ref6">[6]</a></sup>）。M_vec 估算口径见 <code>inference-theory.md</code> §4；若滚动达满窗口（S_kv=28080），单前向重估 ≈2.2e14（注意力单层升至 ≈2.7e12）。</p>
+
+<h3>3.2 多卡并行</h3>
+<p><span class="tag tag-official">官方参考</span> Robbyant 公开推理命令为 8 卡：DiT FSDP + T5 FSDP + Ulysses SP 8（480×832，长 361 帧）<sup><a href="#ref6">[6]</a></sup>；<span class="tag tag-official">vLLM-Omni 集成</span> 使用 TP（QKVParallel/Column/Row 切头与切列，num_heads 需整除 TP；文档验证 TP1/TP2）+ AR-Diffusion paged KV（engine 级），配置：单 stage、max_num_seqs=1、mp 后端、gpu_memory_fraction=0.6、CUDA Graph 预热<sup><a href="#ref8">[8]</a></sup>。SP/USP、PP、CFG 并行、HSDP、VAE 并行均明确不支持<sup><a href="#ref7">[7]</a></sup>。</p>
+<table>
+  <tr><th>策略</th><th>通信量/前向（近似）</th><th>本模型适用性</th></tr>
+  <tr><td>FSDP（官方 8 卡 DiT）</td><td>每层全 gather ≈ P·c/R 分摊；权重 bf16 ≈37 GB 总量 → 8 卡每卡 ≈4.6 GB 权重流量/遍</td><td>官方参考：大模型分片，文本编码器亦 FSDP（--t5_fsdp）<sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>Ulysses SP（官方）</td><td>QKV/out all-to-all ∝ S·H；把单块 S=4680 的注意力与显存按 8 分摊</td><td>长序列（361 帧）窗口 KV 增长时收益明显<sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>TP（vLLM-Omni）</td><td>每块 2 次 all-reduce（attn out + ffn out）∝ S_q·H</td><td>集成现网；40 头对 TP2 友好；T 侧文本 k/v 缓存进一步省通信</td></tr>
+  <tr><td>PP / CFG / VAE 并行</td><td>—</td><td>不支持（vLLM-Omni 显式拒绝）<sup><a href="#ref8">[8]</a></sup></td></tr>
+</table>
+
+<h3>3.3 低精量化</h3>
+<p><span class="tag tag-official">官方</span> 主计算 bf16（部署 dtype=bfloat16，autocast 路径）；fp32 关键路径：时间嵌入与 6/2 通道调制、LayerNorm/RMSNorm 统计、噪声初始化（randn fp32）、VAE encode/decode 输入输出、最终 clamp。QK-Norm 权重与 RMS 归约在 fp32 内完成再回 bf16。<span class="tag tag-community">社区</span> NVFP4/GGUF 量化版本已出现（显存减半方向），但 vLLM-Omni 集成对 quant_config 显式 NotImplemented<sup><a href="#ref8">[8]</a></sup>；无官方 fp8/int8 权重。</p>
+
+<h3>3.4 显存优化</h3>
+<table>
+  <tr><th>场景</th><th>项目</th><th>估算</th></tr>
+  <tr><td rowspan="3">权重（bf16）</td><td>主干 14.05B</td><td>≈28 GB</td></tr>
+  <tr><td>主干+相机分支 ≈18.5B</td><td>≈37 GB<span class="tag tag-est">估算</span></td></tr>
+  <tr><td>文本编码器（UMT5）</td><td>随 checkpoint 提供；官方参考用 T5 FSDP 分担</td></tr>
+  <tr><td rowspan="3">KV（480×832）</td><td>容量：18 帧×1560 tokens×40 头×128×2(K/V)×40 层</td><td>满窗口 ≈23.0 GB/session<span class="tag tag-est">估算</span></td></tr>
+  <tr><td>33 帧实占（9 潜帧）</td><td>≈11.5 GB</td></tr>
+  <tr><td>文本 KV（512×5120×2×40 层）</td><td>≈0.42 GB（常驻复用）</td></tr>
+  <tr><td>激活峰值（单层）</td><td>FFN 中间 S×13824×2B；FA 无 O(S²)</td><td>≈129 MB/层；稠密 score 需 5.26 GB/层（FA 消除）</td></tr>
+  <tr><td>vLLM-Omni 服务</td><td>gpu_memory_fraction 0.6 + 容量扩展按 required(1) 起算</td><td>H200/B200 验证 TP1/TP2、2 会话驻留<sup><a href="#ref8">[8]</a></sup></td></tr>
+</table>
+
+<h3>3.5 FA 与稀疏注意力</h3>
+<p><span class="tag tag-official">官方</span> 自注意力走 vLLM FlashAttention 后端（vllm paged FA / SDPA），causal=False varlen；<strong>“稀疏”体现为 sink+滑窗 KV</strong>：注意力永远只看 ≤18 帧（≤28080 tokens）而非全部历史 → 长滚动下把每层 QK 开销从 O(累计帧²) 压到 O(窗口²)，是小时级滚动可行性的关键（§2.3 掩码小节）。文本 K/V 全请求复用同样避免重复投影。社区稀疏 kernel 未见官方支持。</p>
+
+<h3>3.6 少步蒸馏（DMD）</h3>
+<p><span class="tag tag-official">官方</span> causal-fast 权重即蒸馏产物：论文描述先一致性蒸馏压去噪步数、再 DMD 提升画质并压制漂移，最后在自生成长轨迹上校正累积误差<sup><a href="#ref5">[5]</a></sup><sup><a href="#ref1">[1]</a></sup>；推理每块固定 4 步（num_inference_steps≠4 拒绝），无需 UniPC/DPM++ 多步求解器。配合「块=独立 DMD 单元 + 干净 x0 进 KV」，使 480×832 的连续滚动可逐块流式产出。1.3B 轻量版官方提及但截至撰写未在公开源独立命中<sup><a href="#ref6">[6]</a></sup>。</p>
+
+<h3>3.7 融合算子（核心块）</h3>
+<table>
+  <tr><th>算子</th><th>类型</th><th>输入→输出 shape</th><th>瓶颈</th></tr>
+  <tr><td>QKV 融合线性（self）</td><td>矩阵 GEMM</td><td>[S,5120]×[5120,15360] → [S,15360]</td><td>算力（已融合为单 GEMM）</td></tr>
+  <tr><td>O / ffn / cross q·k·v 线性</td><td>矩阵 GEMM</td><td>[S,5120]↔[5120,13824|5120]</td><td>算力；cross k/v 可缓存（已做）</td></tr>
+  <tr><td>LayerNorm ×3 + QK RMS ×2</td><td>向量（fp32 统计）</td><td>[S,5120] → 同形</td><td>带宽</td></tr>
+  <tr><td>6 通道调制（scale/shift/gate）</td><td>向量逐元素（逐潜帧）</td><td>[S,5120] × 帧级 [1,Fp,1,5120]</td><td>带宽</td></tr>
+  <tr><td>cam scale/shift</td><td>向量逐元素</td><td>[S,5120]</td><td>带宽</td></tr>
+  <tr><td>RoPE_3D（q/k）</td><td>向量</td><td>[S,40,128] → 同形</td><td>带宽（可入 FA prologue）</td></tr>
+  <tr><td>FlashAttention</td><td>已融合矩阵</td><td>q/k/v → attn</td><td>算力/带宽</td></tr>
+</table>
+<p>融合建议：QKV 单 GEMM 官方 checkpoint 已为融合参数（loader 合并 q/k/v）；norm+AdaLN+RoPE 向量链可折入 FA prologue/GEMM epilogue；每层 ≈10 个 GEMM（算力受限）vs ≈15 个向量算子（带宽受限）——按 §3.1 估，向量带宽占比 950PR ≈18%、950DT ≈7%，融合收益 1.07–1.22×。文本 K/V 与历史视频 KV 跨步缓存（官方已实现）等价于免重算融合。</p>
+
+<h3>3.8 其他（模型特色）</h3>
+<ul>
+  <li><strong>交互世界范式</strong><sup><a href="#ref1">[1]</a></sup><sup><a href="#ref5">[5]</a></sup>：状态转移 X_{t+1:t+k} ~ pθ(X_{≤t}, U_{≤t}, C)；公开层支持相机轨迹回放、逐块动作键、文本事件；Agentic Harness（Pilot/Director Agent）为官方产品层，不在公开仓库交付范围<sup><a href="#ref6">[6]</a></sup>。</li>
+  <li><strong>vLLM-Omni 服务拓扑</strong><sup><a href="#ref8">[8]</a></sup>：<code>lingbot_world_v2_stepwise.yaml</code> 单 stage / max_num_seqs=1 / engine_backend=ARDiffusionEngine / step_execution + streaming_output，一次请求多个流式 chunk；模型注册见 <code>model_executor/models/lingbot_world/pipeline.py</code>。</li>
+  <li>长滚动限制：realtime tick 模式每个生成轮次 ≤10 chunk（图像条件地平线 117 像素帧），reset 重开世界。</li>
+</ul>
+
+<!-- ==================== §4 ==================== -->
+<h2 class="sec" id="sec4">4. 性能与加速数据</h2>
+<p>官方仓库未公开逐卡实测 wall-clock 表格；下表汇总裁公开可查信息，均标注来源与配置。不提供 GPU 算力/算力比表。</p>
+<h4>性能数据表</h4>
+<table>
+  <tr><th>模型</th><th>卡 / 并行</th><th>分辨率/帧数</th><th>步数</th><th>配置</th><th>结果</th><th>来源</th></tr>
+  <tr><td>LingBot-World 2.0 14B causal-fast</td><td>官方生产系统（未公开部署栈）</td><td>720p，60 FPS 上限</td><td>DMD 少步</td><td>演示/论文口径</td><td>720p/60 FPS、小时级 20 场景长稳（无公开 wall-clock）</td><td><sup><a href="#ref5">[5]</a></sup><sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>同上（公开参考命令）</td><td>8 GPU：DiT FSDP + T5 FSDP + Ulysses 8</td><td>480×832 / 361 帧</td><td>因果块生成+KV</td><td>generate.py 官方参考</td><td>未公布耗时；8×A6000 48GB 容量可行、无帧率承诺</td><td><sup><a href="#ref6">[6]</a></sup></td></tr>
+  <tr><td>vLLM-Omni 集成</td><td>H200 / B200，TP1/TP2</td><td>480×832 / 33、81 帧（流式 3 / 7 chunk）</td><td>4 DMD</td><td>stepwise yaml，gpu_mem_frac 0.6，CUDA Graph</td><td>正确性/回放一致性验证通过；耗时未公开</td><td><sup><a href="#ref8">[8]</a></sup></td></tr>
+</table>
+
+<h4>加速效果表</h4>
+<table>
+  <tr><th>加速手段</th><th>前 → 后</th><th>加速比</th><th>适用</th><th>来源/属性</th></tr>
+  <tr><td>一致性 + DMD 蒸馏 4 步/块</td><td>多步扩散 → 4 步 probe + 1 commit</td><td>官方宣传关键（论文口径，无数值）</td><td>实时世界生成</td><td><sup><a href="#ref1">[1]</a></sup><span class="tag tag-official">官方</span></td></tr>
+  <tr><td>块级因果 + sink/滑窗 KV</td><td>全历史注意力 → ≤18 帧窗口</td><td>长滚动 O(帧²)→O(窗口²)</td><td>小时级连续生成</td><td><sup><a href="#ref8">[8]</a></sup><span class="tag tag-official">官方</span></td></tr>
+  <tr><td>文本 K/V 请求级复用</td><td>每步重投影 → 每请求一次</td><td>免 40 层×每步 k/v 投影</td><td>所有请求</td><td><sup><a href="#ref8">[8]</a></sup><span class="tag tag-official">官方</span></td></tr>
+  <tr><td>CUDA Graph / paged KV（vLLM-Omni）</td><td>eager → graph 捕获</td><td>降低 launch 开销（无公开数值）</td><td>TP1/TP2 服务</td><td><sup><a href="#ref8">[8]</a></sup><span class="tag tag-official">官方</span></td></tr>
+  <tr><td>NVFP4/GGUF 权重量化</td><td>bf16 → 4bit（显存减半方向）</td><td>社区声称；未给官方基准</td><td>消费级部署</td><td><sup><a href="#ref4">[4]</a></sup><span class="tag tag-community">社区</span></td></tr>
+</table>
+
+<!-- ==================== §5 ==================== -->
+<h2 class="sec" id="sec5">5. 参考文献</h2>
+<ul class="refs">
+  <li id="ref1">[1] LingBot-World 2.0 技术报告《Infinite Worlds with Versatile Interactions》，arXiv:2607.07534（2026-07 发布口径；ID 经 HF paper page 佐证）。<a href="https://huggingface.co/papers/2607.07534">https://huggingface.co/papers/2607.07534</a></li>
+  <li id="ref2">[2] Robbyant/lingbot-world-v2（官方实现仓库）。<a href="https://github.com/robbyant/lingbot-world-v2">https://github.com/robbyant/lingbot-world-v2</a></li>
+  <li id="ref3">[3] robbyant/lingbot-world-v2-14b-causal-fast-diffusers（HuggingFace 权重卡）。<a href="https://huggingface.co/robbyant/lingbot-world-v2-14b-causal-fast-diffusers">https://huggingface.co/robbyant/lingbot-world-v2-14b-causal-fast-diffusers</a></li>
+  <li id="ref4">[4] 社区量化/生态：igorls/lingbot-world-v2-14b-causal-fast-NVFP4 与 realrebelai ComfyUI 适配（toolify/civitai 收录页）。<a href="https://www.toolify.ai/ai-model/igorls-lingbot-world-v2-14b-causal-fast-nvfp4">toolify 收录页</a></li>
+  <li id="ref5">[5] 新智元《全球首个小时级世界模型来了！中国造，已开源》（2026-07-09，媒体综述）。<a href="https://m.163.com/dy/article/L1DA18770511ABV6.html">m.163.com</a></li>
+  <li id="ref6">[6] CSDN《LingBot-World 2.0 深度解析：可交互视频为何被称为世界模型》（社区分析，含官方 generate.py 8 卡命令/版本矩阵/许可边界）。<a href="https://blog.csdn.net/w776341482/article/details/162921223">blog.csdn.net</a></li>
+  <li id="ref7">[7] vLLM-Omni Recipe《LingBot-World 2.0》与支持矩阵（supported_models.md）。<a href="https://github.com/vllm-project/vllm-omni/blob/main/recipes/Robbyant/LingBot-World-2.0.md">recipes/Robbyant/LingBot-World-2.0.md</a> · <a href="https://github.com/vllm-project/vllm-omni/blob/main/docs/models/supported_models.md">docs/models/supported_models.md</a></li>
+  <li id="ref8">[8] vLLM-Omni 源码与设计文档：diffusion/models/lingbot_world/*、experimental/ar_diffusion/*、docs/design/feature/realtime_ar_diffusion.md、RFC #6672。本报告 shape/结构/掩码/服务拓扑均逐行核对自该仓库（行号见各图代码路径）。<a href="https://github.com/vllm-project/vllm-omni/blob/main/docs/design/feature/realtime_ar_diffusion.md">docs/design/feature/realtime_ar_diffusion.md</a></li>
+  <li id="ref9">[9] SGLang Cookbook《LingBot-World 2.0》（Day-0 适配参考）。<a href="https://docs.sglang.io/cookbook/diffusion/LingBot-World/LingBot-World-2.0">docs.sglang.io</a></li>
+  <li id="ref10">[10] 底层技术论文：DMD2《One-step Diffusion with Distribution Matching Distillation》arXiv:2311.18828；DMD《On Distillation of Guided Diffusion Models》arXiv:2304.04717；Improved-DMD2 arXiv:2405.14867。</li>
+  <li id="ref11">[11] 底层技术论文：FlashAttention（arXiv:2205.14135）、RoFormer/RoPE（arXiv:2104.09864）、Wan2.1 系开源视频模型（VAE/UMT5 组件源头，arXiv:2503.20314）。</li>
+</ul>
+
+<p class="note">本报告为离线生成：Mermaid 图依赖 CDN，断网打开时正文与表格仍可读。形状与参数数值以 vLLM-Omni 集成代码为准逐行核算（含 TP=1 口径）；官方参数量与 wall-clock 未见公开第一手数值处以「估算 / 二手」标注。</p>
+
+</div>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', htmlLabels: true, theme: 'base' });
+</script>
+</body>
+</html>
