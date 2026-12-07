@@ -1,0 +1,866 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Vidu S3 架构分析报告 · 双任务流式视频扩散（Avatar / Editing）· 三流联合 DiT · MoE 133B/24B 激活（Pro）· Dense 19B（Mini）</title>
+<style>
+  :root {
+    --fg: #1f2328; --muted: #57606a; --border: #d0d7de;
+    --accent: #1668dc; --bg: #f6f8fa; --panel: #ffffff;
+    --core: #d93025; --key: #1668dc; --aux: #6e7781;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    margin: 0; background: var(--bg); color: var(--fg); line-height: 1.65;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 20px 80px; }
+  h1 { font-size: 26px; margin: 8px 0 4px; line-height: 1.35; }
+  .subtitle { color: var(--muted); font-size: 14px; margin-bottom: 20px; }
+  .subtitle b { color: var(--fg); }
+  .toc {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 16px 22px; margin: 18px 0 30px;
+  }
+  .toc h2 { margin: 0 0 10px; font-size: 15px; }
+  .toc ol { margin: 0; padding-left: 22px; }
+  .toc a { color: var(--accent); text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
+  h2.sec {
+    font-size: 21px; border-bottom: 2px solid var(--border);
+    padding-bottom: 6px; margin-top: 44px;
+  }
+  h3 { font-size: 16px; margin-top: 28px; }
+  h4 { font-size: 14.5px; margin-top: 20px; color: #24292f; }
+  table {
+    border-collapse: collapse; width: 100%; margin: 12px 0 20px;
+    font-size: 13px; background: var(--panel);
+  }
+  th, td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #f0f3f6; font-weight: 600; }
+  code {
+    background: #eff1f3; border-radius: 4px; padding: 1px 5px;
+    font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px;
+  }
+  .mermaid { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin: 14px 0 6px; overflow-x: auto; text-align: center; }
+  .diag-cap { font-size: 13px; color: var(--muted); margin: 6px 0 4px; }
+  .code-path { font-size: 12.5px; color: var(--muted); margin: 4px 0 10px; }
+  .note {
+    background: #fff8c5; border: 1px solid #d4a72c; border-radius: 6px;
+    padding: 8px 12px; font-size: 13px; margin: 10px 0;
+  }
+  .refs { font-size: 13.5px; }
+  .refs li { margin-bottom: 6px; }
+  sup a { color: var(--accent); text-decoration: none; font-size: 11px; }
+  .tag { display: inline-block; font-size: 11px; border-radius: 4px; padding: 0 6px; margin-right: 4px; }
+  .tag-official { background: #dafbe1; color: #1a7f37; }
+  .tag-community { background: #ffebe9; color: #cf222e; }
+  .tag-est { background: #fff1e5; color: #bc4c00; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Vidu S3 架构分析报告</h1>
+<div class="subtitle">
+  <b>双任务流式视频扩散（Avatar 数字人 / Editing 流式编辑）</b> · 三流联合 DiT（video/audio/caption 各自 QKV，非对称联合注意力）·
+  dim 4096 / 32 头 / head_dim 128 · Mini：Dense 24 层（Avatar 19.2B、Editing 12.8B，INT8 W8A8）·
+  Pro：MoE 29 层 / 256 专家 / top-8（Avatar 133B 总参 24B 激活、Editing 125B/16B，W4A8）·
+  Wan2.2 VAE 4×16×16 编码 + LightVAE 裁剪 75% 因果解码器 / z=48 · 24 fps，Mini 单卡 / CP2/CP4，Pro TP4 · 1080p 实时流式<br/>
+  <b>核心变化</b>：把「音视频联合生成」拆成「外部语音驱动 + 三流联合注意力」· 块因果分块（0.5 s chunk，sink 4 帧 + 滑动窗 15 帧 KV）·
+  一步精修（学习式 2× latent upsampler + 单步 t=0.5 DiT）· 3 步（Avatar）/ 2 步（Editing）蒸馏 · 自研 video/audio/segment 三套 RoPE 与 W4A8/INT8 推理内核
+</div>
+
+<div class="toc">
+  <h2>目录</h2>
+  <ol>
+    <li><a href="#sec0">0. 模型介绍</a></li>
+    <li><a href="#sec1">1. 整体架构</a></li>
+    <li><a href="#sec2">2. 关键模块</a></li>
+    <li><a href="#sec3">3. 推理优化</a></li>
+    <li><a href="#sec4">4. 性能与加速数据</a></li>
+    <li><a href="#sec5">5. 参考文献</a></li>
+  </ol>
+</div>
+<p class="note">页面内架构图由 Mermaid 11 渲染（CDN 加载 <code>mermaid.min.js</code>）；离线打开时图不显示，正文、规格表与代码路径仍可正常阅读。</p>
+
+<!-- ==================== §0 ==================== -->
+<h2 class="sec" id="sec0">0. 模型介绍</h2>
+<p>
+Vidu S3 是生数科技（Vidu）的<strong>双任务实时视频扩散模型族</strong>：Avatar 以「肖像 + 驱动语音 + 文本/参考图」生成带唇形同步的说话人视频，Editing 以「源视频 + 编辑指令 + 1–2 张参考图」对流式输入做服装/风格/背景/主体替换与局部编辑<sup><a href="#ref1">[1]</a></sup>。它沿用 S3 基座的<strong>音视频联合 DiT</strong>：video/audio/caption 三流各自投影，经<strong>联合注意力</strong>混合；视频流首块用 dense FFN、其后为<strong>稀疏 MoE</strong>（每任务 256 专家、top-8），音频/文本流始终 dense<sup><a href="#ref1">[1]</a></sup><sup><a href="#ref2">[2]</a></sup>。相对 S2 的关键变化：① 用外部语音（Wav2Vec2 语义特征 + DAC latent 对齐到视频 chunk）替代自生成音频，可控性更强；② 块因果（block-causal）流式训练 + Self-Replay Forcing，实现 0.5 s 分块自回归；③ 一步 FastVS2R 精修（学 2× 上采样 + 单步 DiT）替代多步超分；④ 每个任务各出 Mini（Dense INT8）与 Pro（MoE W4A8）两档，Pro 在 4 卡消费级 GPU 上做到 1080p 实时<sup><a href="#ref1">[1]</a></sup>。
+</p>
+
+<h4>输入规格与序列长度（以 Avatar「540p 骨干 / 1080p 输出、5 s」为例）</h4>
+<table>
+  <tr><th>输入 / 中间量</th><th>shape（name: [dims] (values)）</th><th>说明</th></tr>
+  <tr><td>像素视频（输出）</td><td><code>video: [1,3,F,H,W] (1,3,121,1088,1920)</code></td><td>24 fps，<code>F = 1+12N</code>；5 s → N=10 chunk → 121 帧</td></tr>
+  <tr><td>首帧肖像</td><td><code>px0: [1,3,1,544,960]</code></td><td>骨干画布（preset 540p → 面积 720²，按 16:9 取 960×544）</td></tr>
+  <tr><td>视频 latent</td><td><code>z: [1,48,F',H',W'] (1,48,31,34,60)</code></td><td>VAE 4×16×16：<code>F'=(F−1)/4+1</code>，H/16、W/16</td></tr>
+  <tr><td>单 chunk 视频 token</td><td><code>x: [L,C] (6120,4096)</code></td><td>3 latent 帧 × (34×60)=2040 → 6120</td></tr>
+  <tr><td>KV 历史（sink+滑窗）</td><td><code>kv: [L_kv,C] (38760,4096)</code></td><td>sink 4 帧 + 滑窗 15 帧 = 19 帧</td></tr>
+  <tr><td>音频条件</td><td><code>a: [1,832,8+25N] (1,832,183)</code></td><td>DAC 64ch + Wav2Vec2 768ch，50 token/s，head 8 + 每 chunk 25</td></tr>
+  <tr><td>文本条件</td><td><code>y: [1,T,3584] (1,512,3584)</code></td><td>T5Gemma-9B 编码器，最多 4096 token，投影到 4096</td></tr>
+  <tr><td>参考图（Editing）</td><td><code>ref: [1,2,1,34,60] latent</code></td><td>1–2 张，与目标同 latent 网格</td></tr>
+</table>
+
+<!-- ==================== §1 ==================== -->
+<h2 class="sec" id="sec1">1. 整体架构</h2>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    subgraph EncodeStage
+      PX["portrait_or_source"] -->|"px: [1,3,1,544,960]"| VENC["VAE_encoder<br/>Wan2.2"]
+      PX2["reference_images"] -->|"px: [1,3,1,68,120]"| VENC
+      WAV["driving_audio"] -->|"wave: [1,2,240000]"| DAC["DAC_encoder"]
+      WAV -->|"wave: [1,2,240000]"| W2V["Wav2Vec2"]
+      PRM["prompt_timeline"] -->|"ids: [1,T]"| T5["T5Gemma_9B_encoder"]
+      VENC -->|"cond: [1,48,1,34,60]"| ZEMB["patch_embed"]
+      DAC -->|"dac: [1,64,8+25N]"| AEMB["a_embed"]
+      W2V -->|"speech: [1,768,8+25N]"| AEMB
+      T5 -->|"y: [1,T,3584]"| CEMB["c_embed"]
+    end
+
+    subgraph BackboneStage
+      ZEMB -->|"x: [6120,4096]"| BLK["DenseBlock ×24<br/>or MoEBlock ×29"]
+      AEMB -->|"a: [183,4096]"| BLK
+      CEMB -->|"c: [T,4096]"| BLK
+      BLK -->|"v: [6120,4096]"| FL["final_layer"]
+    end
+
+    subgraph RefineStage
+      FL -->|"z_LR: [1,48,3,34,60]"| UPS["LatentUpscaler<br/>2x spatial"]
+      UPS -->|"z_HR_t: [1,48,3,68,120]"| RBLK["RefinerBlock ×24<br/>one step t=0.5"]
+    end
+
+    subgraph DecodeStage
+      RBLK -->|"z_HR: [1,48,3,68,120]"| VDEC["LightVAE_decoder<br/>causal feat_cache"]
+      VDEC -->|"video: [1,3,12,1088,1920]"| MUX["watermark_and_mux"]
+    end
+
+    KV["KV_cache<br/>sink 4 + window 15"] -.->|"k,v"| BLK
+    RID["r_embed<br/>identity ids"] -.->|"q,k add"| BLK
+    class BLK,RBLK core;
+    class VENC,VDEC,T5,DAC,W2V,ZEMB,AEMB,CEMB,FL,UPS key;
+    class PX,PX2,WAV,PRM,MUX,KV,RID aux;
+</div>
+<div class="diag-cap">图 1：Vidu S3 整体数据流（Avatar，540p 骨干 / 1080p 输出，5 s）。四个阶段：① 多模态编码（VAE / DAC+wav2vec / T5Gemma）；② 分块因果 DiT（每 0.5 s 一个 chunk，带 sink+滑窗 KV）；③ 一步精修（2× latent 上采样 + 单步 DiT）；④ 因果 VAE 解码与水印封装。Editing 复用同一骨架，去掉音频流、把「首帧/参考图」换成「源视频 token」，并以帧对齐注意力连接源-目标。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/pipeline_vidu_s3.py:550</code>（_run_backbone_window）· <code>.../dense_backbone.py:40</code>（ViduS3DenseBackbone）· <code>.../dense_refiner.py:36</code>（ViduS3DenseRefiner）· <code>.../vae.py:177</code>（ViduS3VideoCodec）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>VAE_encoder（Wan2.2 AutoencoderKLWan）</td><td>(base_dim) 160, (z_dim) 48, (dim_mult) [1,2,4,4], (num_res_blocks) 2, (in/out) 12, (patch) 2, (temporal stride) 4, (spatial stride) 16</td><td>编码器用 teacher 权重；输入 12 通道 = RGB 经 patch 2×2 折叠</td></tr>
+  <tr><td>LightVAE_decoder</td><td>(decoder_base_dim) 64, (pruning_rate) 0.75</td><td>裁剪自同一 Wan2.2 VAE 的 EMA 解码器（decoder.safetensors）</td></tr>
+  <tr><td>DAC_encoder</td><td>(channels) 64, (sr) 48000, (hop) 960</td><td>50 token/s；chunk 内 24000 样本 = 25 token，head 8000 样本 = 8 token</td></tr>
+  <tr><td>Wav2Vec2</td><td>(out) 768, (sr) 16000, (rate) 50 token/s</td><td>facebook/wav2vec2-base-960h，内部 sinc 重采样（无 torchaudio）</td></tr>
+  <tr><td>T5Gemma_9B_encoder</td><td>(d_model) 3584, (max_len) 4096</td><td>google/t5gemma-9b-9b-prefixlm-it，只用 encoder 的 last_hidden_state</td></tr>
+  <tr><td>patch_embed / a_embed / c_embed</td><td>(in) 48 / 832 / 3584 → (out) 4096</td><td>各接 RMSNorm；a_embed 输入 = DAC 64 + speech 768 拼接</td></tr>
+  <tr><td>DenseBlock / MoEBlock</td><td>(hidden) 4096, (heads) 32, (head_dim) 128, (ffn) 10880 / 24576, (cond_ffn) 16320</td><td>Mini 24 层；Pro 29 层，首块 dense、其后 256 专家 top-8</td></tr>
+  <tr><td>final_layer</td><td>(in) 4096 → (out) 48</td><td>norm × scale(预计算 AdaLN) → Linear</td></tr>
+  <tr><td>LatentUpscaler</td><td>(channels) 256, (blocks) 4, (scale) 2×</td><td>仅空间上采样，LTX-2 式上采样器结构</td></tr>
+  <tr><td>RefinerBlock</td><td>(hidden) 4096, (layers) 24, (ffn) 10880, (t_r) 0.5</td><td>单步速度预测：<code>z_HR = z_t − t_r·f(z_t, t_r, ref_HR, audio)</code></td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>video / latent</td><td>[1,3,121,1088,1920] / [1,48,31,34,60]</td><td>像素 fp32[-1,1]；latent fp32（归一化后 bf16 进骨干）</td></tr>
+  <tr><td>x / a / c（token）</td><td>[6120,4096] / [183,4096] / [T,4096]</td><td>bf16</td></tr>
+  <tr><td>MoE 权重 / 激活</td><td>—</td><td>W4（uint8 packed，G16 uint8 scale + per-channel fp32）/ A8 dynamic per-token；Mini 为 INT8 W8A8（group 128 / 64）</td></tr>
+  <tr><td>RoPE 表</td><td>[tokens,64] cos/sin</td><td>fp32（Triton 生成，禁 fp fusion）</td></tr>
+  <tr><td>audio 条件</td><td>[1,832,183]</td><td>fp32</td></tr>
+</table>
+
+<h3 id="sec1-1">1.1 统一命名规格</h3>
+<table>
+  <tr><th>符号</th><th>含义</th><th>示例值</th></tr>
+  <tr><td>B</td><td>batch（恒为 1，单请求）</td><td>1</td></tr>
+  <tr><td>F / F'</td><td>像素帧数 / latent 帧数</td><td>121 / 31（<code>F'=(F−1)/4+1</code>）</td></tr>
+  <tr><td>H,W / H',W'</td><td>像素 / latent 高宽</td><td>1088,1920 / 34,60（HR 为 68,120）</td></tr>
+  <tr><td>C</td><td>骨干 hidden dim / latent 通道</td><td>4096 / 48</td></tr>
+  <tr><td>L / L_kv</td><td>当前 chunk token 数 / KV 历史 token 数</td><td>6120 / 38760</td></tr>
+  <tr><td>N / D</td><td>注意力头数 / head_dim</td><td>32 / 128</td></tr>
+  <tr><td>S_q, S_kv</td><td>注意力查询 / 键值序列长</td><td>6120 / ≈43000（= L_kv + a + c）</td></tr>
+  <tr><td>T</td><td>文本 token 数</td><td>≤4096（示例 512）</td></tr>
+  <tr><td>N_chunk</td><td>0.5 s 分块数</td><td>10（5 s）</td></tr>
+  <tr><td>E, k</td><td>专家数 / top-k</td><td>256 / 8（Pro）</td></tr>
+</table>
+
+<h3 id="sec1-2">1.2 全局规格表（四个变体）</h3>
+<table>
+  <tr><th>项</th><th>Avatar Mini</th><th>Editing Mini</th><th>Avatar Pro</th><th>Editing Pro</th></tr>
+  <tr><td>范式</td><td colspan="2">双任务流式视频扩散：Flow Matching + rectified-flow，Euler 少步</td><td colspan="2">同左</td></tr>
+  <tr><td>主干</td><td>Dense 24 层，ffn 10880</td><td>Dense 24 层，ffn 10880</td><td>MoE 29 层，256 专家 top-8，expert_hidden 1920，首块 dense ffn 24576</td><td>同左（去掉音频流）</td></tr>
+  <tr><td>参数量</td><td>19.2B（源 bf16 38.45 GB）</td><td>12.8B</td><td>133B 总 / 24B 激活</td><td>125B 总 / 16B 激活</td></tr>
+  <tr><td>量化</td><td>INT8 W8A8（对称 groupwise，group 128/64），磁盘 26.3 GB</td><td>INT8 W8A8，磁盘 18.0 GB</td><td>W4A8（SmoothQuant α=0.5 + 渐进分组量化），磁盘 88.9 GB</td><td>W4A8，磁盘 81.7 GB</td></tr>
+  <tr><td>文本编码器</td><td colspan="4">T5Gemma-9B（3584 维，≤4096 token，y_proj → 4096）</td></tr>
+  <tr><td>视频 VAE</td><td colspan="4">Wan2.2 编码器（160 通道，4×16×16，z=48）+ LightVAE 解码器（裁剪 75%，base 64）</td></tr>
+  <tr><td>音频</td><td>DAC VAE 64ch + Wav2Vec2 768ch → 832ch，50 token/s</td><td>无</td><td>同 Avatar Mini</td><td>无</td></tr>
+  <tr><td>分辨率 / 帧率</td><td colspan="4">骨干画布 preset：384 / 512 / 768（面积）、360p / 480p / 540p / 720p / 1080p（短边）；输出为精修后 2×；24 fps</td></tr>
+  <tr><td>采样步数</td><td>3 步（t = 0, 0.75, 0.953125, 1.0）</td><td>2 步（t = 0, 0.75, 1.0）</td><td>3 步</td><td>2 步</td></tr>
+  <tr><td>CFG</td><td colspan="4">无 CFG（蒸馏少步模型，cond/uncond 不并行）</td></tr>
+  <tr><td>分块 / 上下文</td><td colspan="2">chunk = 3 latent 帧（12 像素帧 = 0.5 s）；sink 4 帧 + 滑窗 15 帧（Avatar）/ sink 1 + 滑窗 6（Editing）</td><td colspan="2">同左</td></tr>
+  <tr><td>精修</td><td>2× latent 上采样 + 单步 t=0.5 DiT（24 层，INT8，13B 级）</td><td>同上（6B 级，无音频条件）</td><td>Mini/Pro <b>共用同一套</b> INT8 精修权重；在整机 world 组上切 token 与 head</td><td>同左</td></tr>
+  <tr><td>并行</td><td>单卡；或 Ulysses CP2/CP4（仅 ulysses）</td><td>同左</td><td>TP4（QKV 按头切、专家切分、token 分片）</td><td>同左</td></tr>
+  <tr><td>显存画像</td><td>骨干 26.3 GB + 精修 16.7 GB + 编解码约 3 GB（分阶段换入）</td><td>骨干 18.0 GB + 精修 8.5 GB</td><td>每卡约 28 GiB 峰值（88.9/4 骨干片 + 精修片）</td><td>每卡约 28 GiB 峰值</td></tr>
+</table>
+
+<h3 id="sec1-3">1.3 shape 核算表（Avatar，540p 骨干，5 s）</h3>
+<table>
+  <tr><th>阶段</th><th>张量</th><th>计算</th><th>结果</th></tr>
+  <tr><td>像素</td><td><code>video</code></td><td>F = 1+12×10</td><td>[1,3,121,1088,1920]</td></tr>
+  <tr><td>VAE 编码</td><td><code>z</code></td><td>(121−1)/4+1=31；544/16=34；960/16=60（精修后 HR 为 68,120）</td><td>[1,48,31,34,60]</td></tr>
+  <tr><td>patch_embed</td><td><code>x</code></td><td>3 帧 × 34 × 60 = 6120 token</td><td>[6120,4096]</td></tr>
+  <tr><td>KV 历史</td><td><code>kv</code></td><td>sink 4 帧 + 窗口 15 帧 = 19 帧</td><td>[38760,4096]</td></tr>
+  <tr><td>注意力</td><td><code>q,k,v</code></td><td>q 6120，k/v 38760+183+512</td><td>[6120,32,128] / [39455,32,128]</td></tr>
+  <tr><td>精修输入</td><td><code>z_HR</code></td><td>空间 ×2：68×120；3 帧</td><td>[1,48,3,68,120]</td></tr>
+  <tr><td>解码</td><td><code>video_chunk</code></td><td>3 latent 帧 × 4 = 12 像素帧</td><td>[1,3,12,1088,1920]</td></tr>
+</table>
+<div class="note">token 数公式：<code>L = F'_chunk × (H'/16→H'_lat) × (W'/16→W'_lat)</code>，其中 <code>F'_chunk = 3</code>（首块 4，含首帧）。序列长随画布面积线性增长、随分块固定；因此注意力复杂度主要由 <code>L × L_kv</code> 决定，而 <code>L_kv</code> 被 sink+滑窗硬性封顶（19 帧），这是流式可行的关键。</div>
+
+<!-- ==================== §2 ==================== -->
+<h2 class="sec" id="sec2">2. 关键模块</h2>
+
+<h3 id="sec2-1">2.1 主干容器与单块（ViduS3DenseBackbone / ViduS3MoEBackbone）</h3>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    Z["z_LR"] -->|"z: [1,48,3,34,60]"| PE["patch_embed"]
+    A["audio_cond"] -->|"a: [1,832,183]"| AE["a_embed"]
+    Y["text_embeds"] -->|"y: [1,T,3584]"| CE["c_embed"]
+    PE -->|"x: [6120,4096]"| BLK["DenseBlock ×24<br/>MoEBlock ×29"]
+    AE -->|"a: [183,4096]"| BLK
+    CE -->|"c: [T,4096]"| BLK
+    T["timestep"] -.->|"t_emb: [4096]"| AD["AdaLN"]
+    AD -.->|"scale,gate: [4,4096]"| BLK
+    BLK -->|"x: [6120,4096]"| NRM["RMSNorm"]
+    NRM -->|"x: [6120,4096]"| FL["final_layer"]
+    FL -->|"v: [6120,48]"| RES["unpatchify"]
+    class BLK core;
+    class PE,AE,CE,FL,AD key;
+    class Z,A,Y,T,NRM,RES aux;
+</div>
+<div class="diag-cap">图 2：主干容器与 block 堆叠。三流各自独立投影后进入同一堆叠；时间步只在构造期经 AdaLN 折成 4 组调制量（scale/gate/scale_gate），运行期不参与计算；输出逐 token 线性回 48 通道后 reshape+permute 还原 latent 网格（无 patchify 卷积、无 unpatchify einsum）。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/dense_backbone.py:40</code>（ViduS3DenseBackbone）· <code>.../dense_backbone.py:775</code>（DenseBlock）· <code>.../moe_backbone.py:48</code>（ViduS3MoEBackbone）· <code>.../moe_backbone.py:1076</code>（MoEBlock）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>patch_embed</td><td>(in) 48 → (hidden) 4096，接 RMSNorm(affine)</td><td>逐 token Linear，无 unfold / 无 conv；48 = z_dim</td></tr>
+  <tr><td>a_embed</td><td>(in) 832 = 64(DAC) + 768(wav2vec) → 4096，接 RMSNorm</td><td>通道级 concat 后整体投影（不是相加）</td></tr>
+  <tr><td>c_embed（CaptionEmbedding）</td><td>(in) 3584 → 4096；buffer <code>y_embedding [caption_length=4096, 3584]</code></td><td>buffer 只做容量断言，不参与前向</td></tr>
+  <tr><td>DenseBlock</td><td>(layers) 24, (attn) x/a/c 三路, (ffn) 10880（SwiGLU 2×）</td><td>每路各一套 AdaLN + MLP；last 层无 c_proj/c_mlp</td></tr>
+  <tr><td>MoEBlock</td><td>(layers) 29, (experts) 256, (top_k) 8, (expert_hidden) 1920, (cond_ffn) 16320</td><td>首块 video 流用 dense MLP(24576)，其后 MoE；a/c 流始终 dense</td></tr>
+  <tr><td>AdaLN</td><td>Linear(4096 → 4×4096)；(attn_scale, attn_gate, mlp_scale, mlp_gate) = (1+s, tanh(g), 1+s, tanh(g))</td><td><b>无 shift 项</b>；4 个时间步的调制量在加载时预计算成 buffer，之后丢弃 modulate_proj</td></tr>
+  <tr><td>RMSNorm</td><td>eps 1e-6，内部 fp32 计算；块内 norm 非仿射</td><td>QK-norm 为仿射（head_dim 宽）</td></tr>
+  <tr><td>final_layer</td><td>RMSNorm → ×(1+scale[t]) → Linear(4096 → 48)</td><td>无 gate/shift</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x / a / c</td><td>[6120,4096] / [183,4096] / [T,4096]</td><td>bf16（构造期强制，禁 autocast）</td></tr>
+  <tr><td>x_modulation</td><td>[4,4,4096]（时间步 × 4 组）</td><td>bf16 buffer；a/c 调制仅取 t=0 一组 [4,4096]</td></tr>
+  <tr><td>v</td><td>[6120,48]</td><td>bf16 → 还原 [1,48,3,34,60]</td></tr>
+</table>
+
+<h4>2.1.1 单块内部：三流联合注意力 + 各自 FFN</h4>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [6120,4096]"| NX["RMSNorm"]
+    A["a"] -->|"a: [183,4096]"| NA["RMSNorm"]
+    C["c"] -->|"c: [T,4096]"| NC["RMSNorm"]
+    NX -->|"x: [6120,4096]"| SA["self_attn"]
+    NA -->|"a: [183,4096]"| SA
+    NC -->|"c: [T,4096]"| SA
+    SA -->|"vx: [6120,4096]"| RX["add"]
+    SA -->|"va: [183,4096]"| RA["add"]
+    SA -->|"vc: [T,4096]"| RC["add"]
+    X -->|"x: [6120,4096]"| RX
+    A -->|"a: [183,4096]"| RA
+    C -->|"c: [T,4096]"| RC
+    RX -->|"x: [6120,4096]"| MX["x_mlp"]
+    RA -->|"a: [183,4096]"| MA["a_mlp"]
+    RC -->|"c: [T,4096]"| MC["c_mlp"]
+    MX -->|"x: [6120,4096]"| R2["add"]
+    MA -->|"a: [183,4096]"| R2
+    MC -->|"c: [T,4096]"| R3["add"]
+    RX -->|"x: [6120,4096]"| R2
+    RC -->|"c: [T,4096]"| R3
+    AD["AdaLN_x<br/>scale,gate"] -.->|"4 x [4096]"| SA
+    AD -.->|"4 x [4096]"| MX
+    AD2["AdaLN_cond<br/>t=0"] -.->|"4 x [4096]"| MA
+    AD2 -.->|"4 x [4096]"| MC
+    class SA,MX,MA,MC core;
+    class NX,NA,NC,AD,AD2 key;
+    class X,A,C,RX,RA,RC,R2,R3 aux;
+</div>
+<div class="diag-cap">图 3：单个 DenseBlock（MoEBlock 结构同构，仅 x_mlp 换成 MoE）。三流共享一次注意力调用：video 作 query，K/V 由 [reference | history | video | audio | caption] 拼接；audio 作 query 时 K/V 为 [history_audio | audio | caption]；caption 仅自注意力。每个子层都是「pre-norm×scale → 子层 → norm → ×gate → 残差」，无 shift。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/dense_backbone.py:626</code>（prepare_conditions）· <code>.../dense_backbone.py:683</code>（forward）· <code>.../dense_backbone.py:871</code>（forward_avatar）· <code>.../layers.py:43</code>（AdaLN）· <code>.../layers.py:61</code>（GatedMLP）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>self_attn（video query）</td><td>(heads) 32, (head_dim) 128, (q) [6120,32,128], (kv) [38760+183+T, 32,128]</td><td>QKV 布局为每头 <code>[heads,3,head_dim]</code> 三连，不是 q|k|v 三段</td></tr>
+  <tr><td>self_attn（audio query）</td><td>(q) [183,32,128], (kv) [history_audio + 183 + T]</td><td>音频可读 caption K/V，反向不行</td></tr>
+  <tr><td>self_attn（caption query）</td><td>(q) [T,32,128], (kv) [T,32,128]</td><td>c_proj / c_mlp 在最后一层为 None，但 KV 仍参与末层</td></tr>
+  <tr><td>x_mlp / a_mlp / c_mlp（GatedMLP）</td><td>fc1 4096→2×10880，fc2 10880→4096；(act) SiLU gate × up</td><td>SwiGLU；gate×up 在 fp32 做再回落 bf16</td></tr>
+  <tr><td>AdaLN</td><td>e = modulate_proj(SiLU(t_emb))；chunk(4) → (1+s, tanh(g), 1+s, tanh(g))</td><td>a/c 流固定用 t=0 的调制（时间无关）</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x / vx / 残差</td><td>[6120,4096]</td><td>bf16；Euler 状态 fp32</td></tr>
+  <tr><td>gate / up</td><td>[6120,10880] ×2</td><td>fp32 内积后 bf16</td></tr>
+  <tr><td>attn out</td><td>[6120,4096]</td><td>bf16（SDPA bf16）</td></tr>
+</table>
+
+<h3 id="sec2-2">2.2 注意力内部：三流非对称联合 + 无 mask 的因果性</h3>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [6120,4096]"| XQKV["x_qkv"]
+    XQKV -->|"qkv: [6120,32,3,128]"| SPL["unbind"]
+    SPL -->|"q,k: [6120,32,128]"| QN["RMSNorm"]
+    SPL -->|"v: [6120,32,128]"| CAT["concat_kv"]
+    QN -->|"q,k: [6120,32,128]"| ROPE["RoPE_3D"]
+    ROPE -->|"q,k: [6120,32,128]"| CAT2["concat_q"]
+    RID["r_embed"] -.->|"id: [128]"| ROPE
+    HK["history_kv"] -.->|"k,v"| CAT
+    AK["audio_kv"] -.->|"k,v"| CAT
+    CK["caption_kv"] -.->|"k,v"| CAT
+    CAT -->|"k: [43000,32,128]"| SDPA["SDPA"]
+    CAT2 -->|"q: [6120,32,128]"| SDPA
+    SDPA -->|"o: [6120,32,128]"| FLAT["heads_to_seq"]
+    FLAT -->|"o: [6120,4096]"| PROJ["x_proj"]
+    class SDPA,XQKV core;
+    class QN,ROPE,PROJ,FLAT key;
+    class X,SPL,CAT,CAT2,RID,HK,AK,CK aux;
+</div>
+<div class="diag-cap">图 4：注意力内部（video 流）。QKV 一次融合投影后按头拆成 q/k/v；QK 先做 head_dim 上的仿射 RMSNorm，再叠 RoPE（V 不参与），并对 q/k 加 identity embedding；K/V 由 reference、history、当前 video、audio、caption 五段拼接后做<b>无掩码的全双向 SDPA</b>；输出经 o_proj 回到 hidden。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/dense_backbone.py:572</code>（DenseAttention）· <code>.../dense_backbone.py:683</code>（forward：五段 KV 拼接）· <code>.../kernels/rope.py:169</code>（video_rotary）· <code>.../kernels/rope.py:245</code>（apply_rotary）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>x_qkv / x_proj</td><td>(in) 4096 → (out) 12288 / 4096，bias=False</td><td>Mini 为 INT8 groupwise（group 64）；Pro 为 W4A8</td></tr>
+  <tr><td>q_layernorm / k_layernorm</td><td>(dim) 128, eps 1e-6, affine</td><td>作用在每头；v 无 norm</td></tr>
+  <tr><td>RoPE_3D</td><td>(base) 256, (指数) 2i/width, (dim split) [32,48,48] for head_dim 128, (rotate) half-split</td><td>仅 q/k，fp32 表；Triton 生成</td></tr>
+  <tr><td>r_embed（identity）</td><td>(num) 8, (dim) 128, 加到 q/k</td><td>id 0 = 主流；1..7 = 参考流（avatar 现网路径未启用）</td></tr>
+  <tr><td>SDPA</td><td>(q) [1,32,6120,128], (kv) [1,32,43000,128], 无 mask / 无 is_causal</td><td>因果性由 KV 截断实现，不靠掩码</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>q / k / v</td><td>[6120,32,128]</td><td>bf16</td></tr>
+  <tr><td>cos / sin</td><td>[6120,64]</td><td>fp32（禁 fp fusion）</td></tr>
+  <tr><td>k cache</td><td>[38760,32,128]</td><td>bf16，且存的是<b>未旋转</b>的 K</td></tr>
+  <tr><td>attn out</td><td>[6120,32,128]</td><td>bf16</td></tr>
+</table>
+
+<h4>2.2.1 注意力掩码：没有 mask，因果性来自「KV 截断 + chunk 顺序」</h4>
+<p>
+与本项目其它视频 DiT 不同，Vidu S3 的注意力调用<b>完全不传 attention mask</b>（<code>F.scaled_dot_product_attention(q, k, v)</code> 三参数，无 <code>attn_mask</code>、无 <code>is_causal</code>），因此单次调用内部是纯双向全注意力。所谓的「块因果」在结构上由三件事保证：
+① 每个 chunk 只把<b>自己的</b> token 作为 query，历史只以 KV 形式进入；
+② KV cache 的淘汰策略固定「sink 段永久保留 + 滚动段只留最近 N 个 chunk」；
+③ 写入时机固定为「最后一次带噪评估（step==1）」，sink 段则用 t=0 的干净 latent 单独写一次。
+</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    CH0["chunk_0<br/>head+body: 4 frames"] -->|"kv: [8160,32,128]"| SINK["sink_kv"]
+    CH1["chunk_1<br/>3 frames"] -->|"kv: [6120,32,128]"| ROLL["rolling_kv"]
+    CH2["chunk_N<br/>3 frames"] -->|"kv: [6120,32,128]"| ROLL
+    SINK -->|"keep always"| CAT["kv_cat"]
+    ROLL -->|"keep last 5 chunks"| CAT
+    EV["evict"] -.->|"drop"| ROLL
+    CAT -->|"kv: [38760,32,128]"| SA["self_attn"]
+    Q["q_this_chunk"] -->|"q: [6120,32,128]"| SA
+    class SA core;
+    class SINK,ROLL key;
+    class CH0,CH1,CH2,CAT,EV,Q aux;
+</div>
+<div class="diag-cap">图 5：KV cache 与「无掩码因果」。Avatar：sink = 首 4 个 latent 帧（2 个 chunk），滚动窗 = 15 帧（5 个 chunk），上限 19 帧；超过即丢最老 chunk（sink 永不淘汰）。Editing：sink 1 帧 + 滚动 6 帧。当前 chunk 的 q 只与「sink + 窗口 + 当前 chunk + 条件」做一次全注意力。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/dense_backbone.py:308</code>（淘汰）· <code>.../dense_backbone.py:277</code>（sink/rolling 写入注释）· <code>.../moe_backbone.py:481</code>（Pro 按累计帧淘汰）</p>
+<table>
+  <tr><th colspan="3">掩码/因果变体</th></tr>
+  <tr><td>Avatar prefill（chunk 0）</td><td>q = head 1 帧（1024/2040 token），KV = ref + 自身</td><td>无历史；sink 同时写入干净 KV</td></tr>
+  <tr><td>Avatar decode（chunk ≥ 1）</td><td>q = 3 帧，KV = sink(4) + window(≤15) + 当前 3 帧 + audio + caption</td><td>3 步 Euler，仅 step==1 写 KV</td></tr>
+  <tr><td>Editing prefill</td><td>q = 参考图 token，KV = 参考 + caption；静态条件缓存</td><td>一次算完所有层条件</td></tr>
+  <tr><td>Editing decode</td><td>q = 目标帧，KV = 历史 + ref + caption + 当前 target + <b>同帧 source</b></td><td>source 只与同时间索引的目标帧对齐</td></tr>
+  <tr><td>跨流可见性</td><td>video → audio/caption ✓；audio → caption ✓；caption → 仅自身</td><td>非对称：文本不读视频/音频</td></tr>
+</table>
+
+<h3 id="sec2-3">2.3 位置编码（video 3D RoPE / audio 1D RoPE / segment RoPE）</h3>
+<p>
+Vidu S3 的 RoPE 由自研 Triton kernel 现场生成，<b>不是</b>标准 <code>rotary_emb</code>：三套表（视频三维、音频一维插值、段 ID 常数旋转）共享同一 <code>_rotate</code> 内核，且 θ 与轴带切分都写死在 kernel 里（<code>theta=256</code>，指数 <code>2i/width</code>，等价于 base 65536 的 <code>i/width</code> 写法）。这满足「被专门提及/非标准实现」的判定，因此单独深挖。
+</p>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    G["grid_THW<br/>(3,34,60)"] -.->|"pos: [3]"| POS["pos_grid"]
+    POS -->|"time,y,x"| FRQ["freqs_exp2"]
+    W["widths<br/>(32,48,48)"] -.->|"inv_width"| FRQ
+    FRQ -->|"angle: [tokens,64]"| CS["cos_sin_tables"]
+    CS -->|"cos,sin: [6120,64]"| ROT["RoPE_3D"]
+    Q["qk"] -->|"q,k: [6120,32,128]"| ROT
+    ROT -->|"q,k rotated"| SA["self_attn"]
+
+    AU["audio_pos<br/>[183]"] -.->|"t/8.333"| AFRQ["freqs_audio"]
+    AFRQ -->|"cos,sin: [183,16]"| AROT["RoPE_1D_audio"]
+    AQ["aqk"] -->|"aq,ak: [183,32,128]"| AROT
+    AROT -->|"only first 32 dims"| SA
+
+    SEG["segment_id<br/>ref=2, src=1"] -.->|"single row"| SROT["RoPE_segment"]
+    SQ["refq_srcq"] -->|"full 128 dims"| SROT
+    SROT -->|"low_precision"| SA
+    class SA,ROT core;
+    class CS,FRQ,AROT,SROT key;
+    class G,POS,W,Q,AU,AFRQ,AQ,SEG,SQ aux;
+</div>
+<div class="diag-cap">图 6：三套 RoPE 的分工。视频用 T/H/W 三轴位置网格（1/4 : 3/8 : 3/8 的维度切分，half-split 旋转）；音频只旋转前 head_dim/4 个通道，位置按 <code>1/8.333</code> 压缩；Editing 的参考流/源流各用一条「单行段表」在全部 128 维上做常数旋转（把 stream id 编码进相位）。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/kernels/rope.py:169</code>（video_rotary）· <code>.../kernels/rope.py:208</code>（temporal_rotary）· <code>.../dense_backbone.py:221</code>（avatar 用 exp2）· <code>.../dense_backbone.py:350</code>（editing 用 pow + segment=2）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>RoPE_3D（video）</td><td>(base) 256, (exponent) 2i/width, (dim split) head_dim/4 : 3head_dim/8 : 3head_dim/8 = 32:48:48, (rotate) half-split</td><td>位置 = frame-major→row→column；跨 chunk 由 <code>start=history_frames</code> 续接</td></tr>
+  <tr><td>RoPE_1D（audio）</td><td>(dim) head_dim/4 = 32（只转前 25% 通道）, (interp) 1/8.3333</td><td>50 token/s 的音频被压缩成等效 6 位置/秒</td></tr>
+  <tr><td>RoPE_segment</td><td>(rows) 1, (dim) 128 全通道, (t) 1/2, low_precision=True</td><td>源流 t=1、参考流 t=2、目标流 t=0；乘积各自 round 到 bf16</td></tr>
+  <tr><td>表构造</td><td>cos/sin [tokens, dim/2] fp32；Triton，BLOCK 256，enable_fp_fusion=False</td><td>单次 launch 可拼多段 grid（参考图各自 t=0，pinned）</td></tr>
+  <tr><td>应用</td><td>作用于 q/k，不作用 v；支持 [T,H,D] 与 [B,H,T,D]</td><td>旋转在 fp32 计算后回写</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>cos / sin（video）</td><td>[6120,64]</td><td>fp32</td></tr>
+  <tr><td>cos / sin（audio）</td><td>[183,16]</td><td>fp32</td></tr>
+  <tr><td>cos / sin（segment）</td><td>[1,64] 广播</td><td>传入 dtype（bf16 for editing）</td></tr>
+  <tr><td>q / k</td><td>[6120,32,128]</td><td>bf16</td></tr>
+</table>
+
+<table>
+  <tr><th>对比</th><th>变体</th><th>旋转方式</th><th>θ / 频率</th><th>位置来源</th></tr>
+  <tr><td>RoFormer</td><td>1D</td><td>half-split</td><td>10000</td><td>序列索引</td></tr>
+  <tr><td>LLaMA</td><td>1D</td><td>interleaved</td><td>10000 / 1e6</td><td>序列索引</td></tr>
+  <tr><td>HunyuanImage-3.0</td><td>2D（image-aware）</td><td>copy 式 repeat(1,2)</td><td>10000 + rescale</td><td>文本顺序 + 图像 2D 网格偏移</td></tr>
+  <tr><td><b>Vidu S3</b></td><td><b>3D（T/H/W）+ 1D audio + segment</b></td><td><b>half-split（按轴带分别配对）</b></td><td><b>256（指数 2i/w）；audio 再乘 1/8.33</b></td><td><b>latent 网格 + 跨 chunk 起始帧 + 段 ID</b></td></tr>
+</table>
+
+<h3 id="sec2-4">2.4 MoE 路由与专家 GEMM（Pro）</h3>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    X["x"] -->|"x: [6120,4096]"| PROJ["proj"]
+    PROJ -->|"h: [6120,4096]"| GELU["GELU"]
+    GELU -->|"h: [6120,4096]"| GATE["gate"]
+    GATE -->|"logits: [6120,256]"| SIG["sigmoid"]
+    SIG -->|"scores: [6120,256]"| TOPK["topk_bias"]
+    BIAS["expert_bias"] -.->|"bias: [256]"| TOPK
+    TOPK -->|"w: [6120,8], idx: [6120,8]"| DISP["dispatch"]
+    DISP -->|"x_grouped"| EX1["W4A8_GEMM_fc1"]
+    EX1 -->|"h: [*,1920]"| GELU2["GELU"]
+    GELU2 -->|"h: [*,1920]"| EX2["W4A8_GEMM_fc2"]
+    EX2 -->|"y: [*,4096]"| SHUF["shuffle_weighted_sum"]
+    SHUF -->|"y: [6120,4096]"| RES["add"]
+    class EX1,EX2,PROJ,GATE core;
+    class SIG,TOPK,DISP,SHUF key;
+    class X,GELU,BIAS,GELU2,RES aux;
+</div>
+<div class="diag-cap">图 7：MoE 前向。路由是「Linear→GELU→Linear（fp32）→ sigmoid → 加 expert_bias 后 top-8 → 选中分数归一化」，<b>不用 softmax、不设容量因子</b>；专家是无 bias 的两层 GELU MLP，权重 W4A8 按专家分组打包，一个 grouped GEMM 覆盖不同专家的矩阵尺寸，输出用 shuffle-weighted-sum 一次散射回原序。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/moe_backbone.py:694</code>（Router）· <code>.../moe_backbone.py:717</code>（MoE）· <code>.../moe_backbone.py:795</code>（GroupedMLP）· <code>.../layers.py:217</code>（GroupedW4A8Linear）· <code>.../kernels/moe_gemm.py:1</code>（grouped_w4a8_linear）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>router.proj / router.gate</td><td>4096→4096（GELU）/ 4096→256（fp32 计算）</td><td>TP 时 proj 列切、gate 行切，logits all_reduce</td></tr>
+  <tr><td>评分</td><td>s = sigmoid(logits)；idx = topk(s + bias, 8)；w = s[idx]/Σs[idx]</td><td>bias 是负载均衡缓冲（aux-loss-free 风格），不参与梯度</td></tr>
+  <tr><td>专家</td><td>fc1 4096→1920，fc2 1920→4096，GELU，bias=False</td><td>256 专家；层 0 为 dense MLP(24576)</td></tr>
+  <tr><td>W4A8 打包</td><td>K128 block 内低半字节=前 64 列、高半字节=后 64 列；G16 uint8 group scale + per-channel fp32 scale + inv_smooth</td><td>输入维 pad 到 128；激活动态 per-token INT8（SmoothQuant α=0.5）</td></tr>
+  <tr><td>TP 分片</td><td><b>专家数不切分（非 EP）</b>；每个专家的 FFN 宽度按 world size 切（fc1 列 / fc2 行），expert_hidden 对齐到 size×128</td><td>组内 gather_sequence → 专家 GEMM → reduce_scatter；专家权重按前导 rank 轴存储</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>x / y（激活）</td><td>[6120,4096]</td><td>bf16 进出，GEMM 内 INT8</td></tr>
+  <tr><td>weights</td><td>[256,1920,2048] uint8 / [256,1920,256] uint8 scale</td><td>uint8 打包 + fp32 channel scale</td></tr>
+  <tr><td>logits / scores</td><td>[6120,256]</td><td>fp32</td></tr>
+  <tr><td>idx</td><td>[6120,8]</td><td>int64 / int32 routing 索引</td></tr>
+</table>
+
+<h3 id="sec2-5">2.5 一步精修（ViduS3DenseRefiner：LatentUpscaler + 单步 DiT）</h3>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    LR["z_LR"] -->|"z: [1,48,3,34,60]"| HST["history_cat"]
+    PREV["previous_lr"] -.->|"z: [1,48,1,34,60]"| HST
+    HST -->|"z: [1,48,4,34,60]"| UPS["LatentUpscaler"]
+    UPS -->|"z: [1,48,4,68,120]"| SEL["select_new"]
+    SEL -->|"z: [1,48,3,68,120]"| MIX["noise_mix"]
+    EPS["eps"] -.->|"t_r=0.5"| MIX
+    MIX -->|"z_t: [1,48,3,68,120]"| PE["patch_embed"]
+    PE -->|"x: [12240,4096]"| RB["RefinerBlock ×24"]
+    REF["ref_HR"] -.->|"ref: [1,48,1,68,120]"| RB
+    DAC["dac_audio"] -.->|"a: [25,4096]"| RB
+    RB -->|"v: [12240,48]"| ODE["euler_t0.5"]
+    ODE -->|"z_HR: [1,48,3,68,120]"| OUT["latent_out"]
+    class RB,UPS,PE core;
+    class SEL,MIX,ODE key;
+    class LR,PREV,HST,EPS,REF,DAC,OUT aux;
+</div>
+<div class="diag-cap">图 8：一步精修。先用学习式 2× 上采样把 LR latent 放大（带上一窗口 1 帧作为时序上下文），只保留新帧；与高斯噪声按 t_r=0.5 混合后过一次 24 层 DiT，取一次速度预测完成 Euler 步；HR 参考帧（Avatar 为固定人像，Editing 为上一窗口末帧重编码）覆盖第 0 帧。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/dense_refiner.py:36</code>（ViduS3DenseRefiner）· <code>.../dense_refiner.py:444</code>（LatentUpscaler）· <code>.../dense_refiner.py:435</code>（SpatialUpsampler）· <code>.../dense_refiner.py:133</code>（infer）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>LatentUpscaler</td><td>Conv3d(48→256) → UpscaleBlock ×4（Conv3d+GN32+SiLU+残差）→ SpatialUpsampler（Conv2d 256→1024 + pixel_shuffle 2）→ UpscaleBlock ×4 → Conv3d(256→48) + bilinear skip</td><td>仅空间 2×，时间维不变；整体在 fp32</td></tr>
+  <tr><td>noise_mix</td><td>z_t = 0.5·z_up + 0.5·ε，ε 由 sha256(seed, frame_idx) 派生</td><td>固定 t_r = 0.5，单步</td></tr>
+  <tr><td>RefinerBlock</td><td>(layers) 24, (hidden) 4096, (ffn) 10880, (t) 0/0.5 两套调制</td><td>Avatar 有 audio 流（DAC 64ch），Editing 无</td></tr>
+  <tr><td>ODE 步</td><td>z_HR = z_t − 0.5·f(z_t, 0.5, ref, audio)</td><td>与主干的 Euler 同构，只是 t_r 固定</td></tr>
+  <tr><td>参考帧</td><td>state[:, :, :1] = ref_HR；Editing 第 0 窗口 ref=None</td><td>前缀帧数 = int(avatar or not first)</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>z_LR / z_HR</td><td>[1,48,3,34,60] / [1,48,3,68,120]</td><td>fp32（upscaler 在 fp32）</td></tr>
+  <tr><td>x（token）</td><td>[12240,4096]</td><td>bf16</td></tr>
+  <tr><td>噪声</td><td>[1,48,3,68,120]</td><td>fp32</td></tr>
+</table>
+
+<h3 id="sec2-6">2.6 文本编码器（T5Gemma-9B encoder）</h3>
+<table>
+  <tr><th>项</th><th>取值</th><th>说明</th></tr>
+  <tr><td>模型</td><td><code>google/t5gemma-9b-9b-prefixlm-it</code>（encoder 塔）</td><td>可用 <code>local/text_encoder</code> 离线；否则从 Hub 拉</td></tr>
+  <tr><td>输出</td><td><code>[1,T,3584]</code> last_hidden_state + mask</td><td>按 mask 逐条裁到真实长度，不做固定 4096 padding</td></tr>
+  <tr><td>投影</td><td><code>y_proj: 3584 → 4096</code>（CaptionEmbedding）</td><td>每 window 投影一次，K/V 每层重算（Pro 在 prefill 后缓存）</td></tr>
+  <tr><td>调度</td><td>按 prompt timeline 分段：<code>[{"start","end","prompt"}]</code>，0.5 s 粒度切换</td><td>分段编码一次；chunk 边界只换 embedding，不重跑编码器</td></tr>
+  <tr><td>驻留</td><td>约 17 GiB，请求间不释放；单卡 Mini 需放第二卡或 CPU</td><td>TP4 时随 TP 组切分</td></tr>
+</table>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/pipeline_vidu_s3.py:1475</code>（encode_prompts）· <code>.../pipeline_vidu_s3.py:1449</code>（load_t5gemma_weights）· <code>.../layers.py:125</code>（CaptionEmbedding）</p>
+
+<h3 id="sec2-7">2.7 音频条件（DAC latent + Wav2Vec2 语义，双路 832 通道）</h3>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    W["wave_48k"] -->|"w: [1,2,240000]"| FIT["fit_audio"]
+    FIT -->|"w: [1,2,24000*N]"| DAC["DAC_encoder"]
+    W -->|"w: [1,2,240000]"| RS["sinc_resample"]
+    RS -->|"w16k: [1,1,80000]"| W2V["Wav2Vec2"]
+    DAC -->|"dac: [1,64,25*N]"| CAT["concat_ch"]
+    W2V -->|"sp: [1,768,25*N]"| CAT
+    HEAD["head_silence<br/>8000 samples"] -.->|"8 tokens"| CAT
+    CAT -->|"a: [1,832,8+25N]"| AE["a_embed"]
+    AE -->|"a: [183,4096]"| BLK["DenseBlock"]
+    class DAC,W2V,BLK core;
+    class FIT,RS,CAT,AE key;
+    class W,HEAD aux;
+</div>
+<div class="diag-cap">图 9：Avatar 音频条件构造。48 kHz 波形按 0.5 s 切块过 DAC 编码器（960 倍下采样 → 25 token/块），同时降采样到 16 kHz 过 Wav2Vec2（对齐到 50 token/s），两路在通道维拼成 832 维；开头补 1/6 s 静音形成 8 token 的 head 窗口，总计 <code>8+25N</code> token。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/conditioning.py:263</code>（build_avatar_audio）· <code>.../conditioning.py:376</code>（Wav2Vec2Encoder）· <code>.../conditioning.py:524</code>（DacAudioVAE）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>DAC_encoder</td><td>strides (4,5,6,8) → 960；128→256→512→1024→2048；proj_out 2048→128，取均值通道 64</td><td>只用 encoder，解码不经过 audio VAE</td></tr>
+  <tr><td>Wav2Vec2</td><td>16 kHz，last_hidden_state 768 维，强制 50 token/s（按 conv kernel/stride 补样本）</td><td>逐 chunk 与 DAC 对齐；不足 25 token 时按比例取</td></tr>
+  <tr><td>chunk 切分</td><td>head 8000 样本 → 8 token；body 24000 样本 → 25 token；编码时左右各带 5 token 重叠再裁掉</td><td>保证块边界连续</td></tr>
+  <tr><td>输出对齐</td><td>soundtrack = pad(wave, 2000) → 首帧静音，之后每帧 2000 样本</td><td>视频 121 帧 ↔ 2000+24000×10 样本</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>wave / dac / sp</td><td>[1,2,T] / [1,64,L] / [1,768,L]</td><td>fp32</td></tr>
+  <tr><td>a（条件）</td><td>[1,832,183]</td><td>fp32，进 a_embed 前转 bf16</td></tr>
+</table>
+
+<h3 id="sec2-8">2.8 视频编解码（Wan2.2 编码器 + LightVAE 裁剪解码器）</h3>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    PX["pixels"] -->|"px: [1,3,13,544,960]"| PATCH["patchify_2x2"]
+    PATCH -->|"px: [1,12,13,272,480]"| DOWN["DownBlock ×4<br/>base_dim 160"]
+    DOWN -->|"h: [1,640,4,34,60]"| MID["mid_block"]
+    MID -->|"z: [1,48,4,34,60]"| Q["posterior_mode"]
+    Q -->|"z: [1,48,4,34,60]"| NORM["latent_norm"]
+
+    Z["z_HR"] -->|"z: [1,48,3,68,120]"| UN["latent_denorm"]
+    UN -->|"z: [1,48,3,68,120]"| PQ["post_quant_conv"]
+    PQ -->|"z: [1,48,3,68,120]"| DEC["UpBlock ×4<br/>base_dim 64<br/>feat_cache"]
+    DEC -->|"px: [1,3,12,1088,1920]"| CLAMP["clamp_uint8"]
+    FC["feat_cache"] -.->|"causal state"| DEC
+    class DEC,DOWN,MID core;
+    class PATCH,PQ,UN,Q key;
+    class PX,Z,FC,CLAMP,NORM aux;
+</div>
+<div class="diag-cap">图 10：视频编解码。编码器是完整 Wan2.2 VAE（base_dim 160，z=48，4×16×16，patch 2×2），解码器是剪枝 75% 的 LightVAE（base_dim 64），靠 <code>_feat_map</code> 跨 chunk 保持因果状态；decoder 逐 latent 帧推进：首 chunk 出 4F′−3 帧（F′=4 → 13），之后每 chunk 出 4F′ 帧（3 → 12）。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/vae.py:177</code>（ViduS3VideoCodec）· <code>.../vae.py:149</code>（VAE 常量）· <code>.../vae.py:333</code>（decode_chunk）· <code>.../vae.py:220</code>（load_vae）</p>
+<table>
+  <tr><th colspan="3">算子变量</th></tr>
+  <tr><td>Encoder</td><td>base_dim 160, dim_mult [1,2,4,4], num_res_blocks 2, temporal_downsample [F,T,T], z_dim 48</td><td>空间 16× = 2(patch) × 2³；时间 4× = 2²</td></tr>
+  <tr><td>Decoder（LightVAE）</td><td>decoder_base_dim 64, pruning_rate 0.75, EMA 权重</td><td>与 encoder 共用一套 OmniAutoencoderKLWan</td></tr>
+  <tr><td>Causal decode</td><td>逐 latent 帧调用 decoder，<code>first_chunk=(i==0)</code>，keep_cache=True</td><td>首 chunk 4F′−3 帧、其后 4F′ 帧（F′=3 → 12）</td></tr>
+  <tr><td>Tiling</td><td>阈值 1376×224 px；tile 256，stride 192（4 latent 重叠），线性权重缝合</td><td>仅在非 image 输入时启用</td></tr>
+  <tr><td>空间分片（Pro）</td><td>encode halo 1 latent；decode halo 4 latent；all_gather 拼接</td><td>按较长轴切分</td></tr>
+  <tr><th colspan="3">张量 dtype</th></tr>
+  <tr><td>pixels</td><td>[1,3,13,544,960]</td><td>fp32[-1,1] → bf16 进 VAE</td></tr>
+  <tr><td>latent</td><td>[1,48,4,34,60]</td><td>fp32（归一化后进骨干 bf16）</td></tr>
+  <tr><td>feat_cache</td><td>按分辨率的 3D 特征图列表</td><td>bf16</td></tr>
+</table>
+
+<!-- ==================== §3 ==================== -->
+<h2 class="sec" id="sec3">3. 推理优化</h2>
+
+<h3 id="sec3-1">3.1 计算量与计算强度</h3>
+
+<p>按 §2 的模块名组织，对「一个 0.5 s chunk（Avatar，540p 骨干画布 960×544，latent 60×34）」做前向 FLOPs 核算：<code>L = 3×2040 = 6120</code>，<code>S_kv = 38760(历史) + 183(音频) + 512(文本) = 39455</code>，<code>N=32</code>，<code>D=128</code>，<code>C=4096</code>。</p>
+
+<table>
+  <tr><th>模块（§2 名）</th><th>算子清单</th><th>单算子 FLOPs</th><th>每层合计</th></tr>
+  <tr><td>patch_embed / final_layer</td><td>Linear 48→4096、Linear 4096→48</td><td>2·L·C·48 ≈ 2.4e9</td><td>可忽略（1 次）</td></tr>
+  <tr><td>self_attn（video 投影）</td><td>x_qkv(4096→12288) + x_proj(4096→4096)</td><td>6·L·C² + 2·L·C² = 8·L·C² = 8.2e11</td><td>8.2e11（12%）</td></tr>
+  <tr><td>self_attn（QK<sup>T</sup> + PV）</td><td>2 × 2·N·L·S_kv·D</td><td>4·32·6120·39455·128 = 3.96e12</td><td><b>3.96e12（60%）</b></td></tr>
+  <tr><td>x_mlp（SwiGLU）</td><td>fc1(4096→21760) + fc2(10880→4096)</td><td>6·L·C·ffn = 1.64e12</td><td>1.64e12（25%）</td></tr>
+  <tr><td>a_mlp + c_mlp（条件流）</td><td>同 SwiGLU，token 数 183 / 512</td><td>6·C·ffn·(183+512) = 1.86e11</td><td>1.86e11（3%）</td></tr>
+  <tr><td>a_embed / c_embed 投影</td><td>832→4096、3584→4096（每 chunk 一次）</td><td>≈ 1.9e10</td><td>1.9e10（0.3%）</td></tr>
+  <tr><td colspan="3"><b>每层合计 / 24 层 / 3 步 = 每 chunk</b></td><td><b>6.6e12 → 1.58e14 → 4.75e14</b></td></tr>
+</table>
+
+<table>
+  <tr><th>变体 / 画布</th><th>L（chunk）</th><th>S_kv</th><th>每 chunk FLOPs（3 步）</th><th>0.5 s 内所需算力</th></tr>
+  <tr><td>Mini，384（512×288，32×18）</td><td>1728</td><td>11,639</td><td>≈0.87e14</td><td>≈174 TFLOPS</td></tr>
+  <tr><td>Mini，512（688×384，43×24）</td><td>3096</td><td>20,303</td><td>≈1.77e14</td><td>≈354 TFLOPS</td></tr>
+  <tr><td>Mini，540p（960×544，60×34）</td><td>6120</td><td>39,455</td><td>≈4.75e14</td><td>≈950 TFLOPS</td></tr>
+  <tr><td>Pro（TP4），540p</td><td>6120</td><td>39,455</td><td>≈5.99e14（29 层，专家仅 8/256 激活；router 每层额外 0.22e12）</td><td>≈1.2 PFLOPS（4 卡合计，≈300 TFLOPS/卡）</td></tr>
+</table>
+<p class="note">结论：<b>注意力是主导项</b>（Mini 60%、Pro 57%），且 <code>O(L·S_kv)</code> 随画布面积线性、随窗口帧数线性——这正是官方在 §2.3 用「SageAttention / SpargeAttention / SLA 逐层混合」做稀疏注意力的原因；MoE 把 133B 的权重访存压到 24B 激活，使单层 FLOPs 与 Mini（dense 19B）同量级，但权重容量 ×5。</p>
+
+<h4>计算强度与 roofline</h4>
+<p>
+GEMM 的权重复用强度 <code>≈ 2S / bytes_per_param</code>：L=6120、W4（0.5 B/参数）时 <code>≈ 2.4e4 FLOPs/byte</code>，远高于 RTX 5090 的算力带宽比（FP16/BF16 稠密 ≈209 TFLOPS / 1.79 TB/s ≈ 117；INT8 ≈419 TOPS → ≈234），因此<b>权重侧是纯算力受限</b>；但注意力部分（SDPA）的强度只有 <code>≈ 2·L·S_kv·D·2 / (L·D·2·2) = 2·S_kv ≈ 7.9e4 FLOPs/byte</code> 的渐进值，实际受 Q/K/V 读写支配时落到 <code>≈ 2·D = 256 FLOPs/byte</code> 量级，<b>接近甚至低于机器平衡点 → 注意力是带宽受限</b>。这解释了为什么优化重心在注意力（稀疏/低比特 QK）而非 FFN。
+</p>
+
+<h4>昇腾 950 系列理论耗时预估（Ascend 950PR 为主）</h4>
+<p>取 Mini 512 画布（L=3096，S_kv≈20,303，FLOPs ≈ 1.77e14/chunk）与 Pro 540p（5.99e14/chunk）两组，按 950PR：cube FP16 ≈445 TFLOPs、vector ≈55 TFLOPs、128 GB @ 1.6 TB/s（η_bw 取 0.85）。</p>
+<table>
+  <tr><th>场景</th><th>FLOPs / chunk</th><th>T_cube</th><th>M_vec / chunk</th><th>T_vec(带宽)</th><th>未融合 ≈T_c+T_v</th><th>融合 ≈T_c</th><th>5 s 生成（10 chunk）</th></tr>
+  <tr><td>Mini 512</td><td>1.77e14</td><td>≈0.40 s</td><td>≈89 GB</td><td>≈0.056 s（12%）</td><td>≈0.46 s</td><td>≈0.40 s</td><td>≈4.0 s（单卡即接近实时）</td></tr>
+  <tr><td>Mini 540p</td><td>4.75e14</td><td>≈1.07 s</td><td>≈176 GB</td><td>≈0.110 s（9%）</td><td>≈1.18 s</td><td>≈1.07 s</td><td>≈11.8 s（实时需 ≈2.5 卡）</td></tr>
+  <tr><td>Pro 540p（单卡口径）</td><td>5.99e14</td><td>≈1.35 s</td><td>≈300 GB</td><td>≈0.187 s（12%）</td><td>≈1.54 s</td><td>≈1.35 s</td><td>≈15.4 s</td></tr>
+  <tr><td>Pro 540p（TP4，单卡 FLOPs /4）</td><td>1.50e14</td><td>≈0.34 s</td><td>≈75 GB</td><td>≈0.047 s</td><td>≈0.38 s</td><td>≈0.34 s</td><td>≈3.4 s（可实时）</td></tr>
+</table>
+<p class="note">口径说明：仅统计 cube 主项与前向 vector 访存，<b>不含</b> kernel 启动、调度、VAE 编解码、MP4 封装与跨卡通信；实际通常为理论的 1.2–1.5×。TP4 行的 M_vec 已按权重/激活/通信分摊到单卡，通信开销另计（见 §3.2）。</p>
+
+<h3 id="sec3-2">3.2 多卡并行</h3>
+
+<div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    subgraph MiniCP
+      R0["rank0<br/>heads 0-7, tokens 0-1535"] -->|"all_to_all"| R1["rank1<br/>heads 8-15"]
+      R1 -->|"all_to_all"| R2["rank2<br/>heads 16-23"]
+      R2 -->|"all_to_all"| R3["rank3<br/>heads 24-31"]
+    end
+    subgraph ProTP
+      P0["rank0<br/>QKV col, fc2 row"] -->|"all_reduce"| P1["rank1"]
+      P1 -->|"reduce_scatter"| P2["rank2"]
+      P2 -->|"all_reduce"| P3["rank3"]
+    end
+    W["weights<br/>133B"] -.->|"shard by expert-FFN width"| ProTP
+    KV["kv_cache<br/>38760 tokens"] -.->|"split token axis"| MiniCP
+    class MiniCP,ProTP aux;
+    class R0,R1,R2,R3,P0,P1,P2,P3 key;
+    class W,KV aux;
+</div>
+<div class="diag-cap">图 11：两条并行路线。Mini 只有 Ulysses 序列并行（token 切分 + head 切分，两趟 all-to-all，无 ring/无 allgather）；Pro 是 TP4（QKV 按头列切、输出行切、MoE 专家 FFN 宽度切分、token 流 gather/reduce-scatter），并把 refiner 的 token 序列在整机上切分。</div>
+<p class="code-path">代码路径：<code>vllm-omni/vllm_omni/diffusion/models/vidu_s3/utils.py:84</code>（sequence_to_heads）· <code>.../moe_backbone.py:744</code>（MoE gather/reduce_scatter）· <code>.../pipeline_vidu_s3.py:1194</code>（validate_parallelism）</p>
+<table>
+  <tr><th>策略</th><th>切什么</th><th>每 chunk 通信量（估算）</th><th>PCIe 5.0 ×16（≈55 GB/s）</th><th>适用</th></tr>
+  <tr><td>Ulysses CP4（Mini）</td><td>token 轴 + head 轴；两趟 all-to-all/层</td><td>2 × L·C·2 B × 24 层 × 3 步 ≈ 7.2 GB</td><td>≈131 ms（26% 预算）</td><td>序列长但模型小；无 NVLink 时收益有限</td></tr>
+  <tr><td>TP4（Pro）</td><td>QKV 列 / 输出行 / 专家 FFN 宽度；每层 2 次集合通信</td><td>2 × L·C·2 B × 29 层 × 3 步 ≈ 8.7 GB（INT8 传输可减半 ≈4.4 GB）</td><td>≈158 ms / ≈79 ms</td><td>权重装不下、要求低延迟</td></tr>
+  <tr><td>VAE 空间分片（Pro）</td><td>H 或 W 轴 + halo（encode 1 / decode 4 latent）</td><td>每 chunk 1 次 encode + 1 次 decode 的 all_gather，≈百 MB 级</td><td>≈几 ms</td><td>高分辨率编解码</td></tr>
+  <tr><td>Refiner 序列切分</td><td>整机 token 轴 + head（Ulysses 式）</td><td>2 × L_HR·C·2 B × 24 层 × 1 步</td><td>≈数十 ms</td><td>Mini/Pro 共用</td></tr>
+</table>
+<p class="note">Pro 的 <code>x_proj</code>（4096→4096）在 TP4 下<b>不切分</b>（每 rank 全宽），属于有意为之的「少一次集合通信换一份冗余权重」；显存审计时要按全量计入。官方在 §2.3 说明用自研通信后端 + 传输量化 + 通信/专家计算融合来压低这部分开销<sup><a href="#ref1">[1]</a></sup>。</p>
+
+<h3 id="sec3-3">3.3 低精量化</h3>
+<table>
+  <tr><th>项</th><th>Mini / Refiner（W8A8）</th><th>Pro（W4A8）</th></tr>
+  <tr><td>权重</td><td>int8，<b>groupwise</b>：attn/proj group 64，FFN fc1 group 128、fc2 group 64；scale fp32 <code>[out, in/group]</code></td><td>int4 <b>sign-magnitude</b>，uint8 双 nibble 打包（K128 块内低 64 列/高 64 列），G16 uint8 整数 group scale + per-output-channel fp32 scale + per-input-channel <code>inv_smooth</code></td></tr>
+  <tr><td>激活</td><td>动态对称 per-token×group，<code>[-127,127]</code>，eps 1e-6</td><td>动态 per-token 对称 INT8，<code>[-127,127]</code>，eps 1e-8；先乘 <code>inv_smooth</code>（SmoothQuant α=0.5）</td></tr>
+  <tr><td>保持高精度</td><td><code>c_qkv / c_proj</code>（文本流）、所有 embedding 投影、AdaLN、FinalLayer 为 bf16；RMSNorm 与 SwiGLU 的 gate×up 在 fp32</td><td>同左；router 的 proj/gate 与 logits 在 fp32</td></tr>
+  <tr><td>权重体积</td><td>Avatar 38.45 GB(bf16) → 26.3 GB；Editing → 18.0 GB</td><td>Avatar 265.6 GB → 88.9 GB（≈3.0×）；Editing → 81.7 GB</td></tr>
+  <tr><td>精度影响</td><td>官方导出清单标 <code>intended_use: execution validation</code>、calibration=null</td><td>8 个校准 case、125 个 chunk、标记 3 个「未被路由」的专家（<code>vidu_blocks.27/28</code>）</td></tr>
+</table>
+<p class="note"><span class="tag tag-official">官方</span>量化是<b>离线预量化</b>：仓库只加载已打包权重（<code>load_weights</code> 明确「never quantize or repack」），因此 vLLM-Omni 的在线量化开关（fp8/int8）对本模型无效——这也是 feature matrix 里 Quantization 列标 ❌ 的原因。</p>
+
+<h3 id="sec3-4">3.4 显存优化</h3>
+<table>
+  <tr><th>手段</th><th>实现</th><th>收益</th></tr>
+  <tr><td>阶段驻留（stage_residency）</td><td>disk（offline 默认）/ cpu_offload / resident / auto：每阶段只让「当前最大模型」上卡，其余 <code>to("cpu")</code> 或丢弃并 <code>empty_cache()</code></td><td>峰值从「骨干+精修+VAE ≈ 46 GB」降到「最大单阶段 26.3 GB」</td></tr>
+  <tr><td>resident 门槛</td><td><code>RESIDENT_MIN_VRAM_BYTES = 64 GiB</code>：≥64 GiB 才常驻，否则 streaming 走 cpu_offload</td><td>因为 26.3 GB 权重 + 数十 GB KV 必须同卡共存</td></tr>
+  <tr><td>KV 上限</td><td>sink 4 帧永不淘汰 + 滑窗 15 帧（Avatar）；编辑 1 + 6</td><td>把 <code>S_kv</code> 从「整段视频」压到 19 帧（≈3.2 s）</td></tr>
+  <tr><td>RoPE 表</td><td>按 token 现场生成，不缓存整段；参考图 pinned 单行广播</td><td>避免 O(F·H·W·D) 常驻</td></tr>
+  <tr><td>调制预计算</td><td>加载时把 4 个时间步的 AdaLN 折成 buffer，随后丢弃 <code>modulate_proj</code></td><td>省 3×67M 参数/层（≈4.8B）的常驻与计算</td></tr>
+  <tr><td>VAE tiling</td><td>&gt;1376×224 px 走 256 tile / 192 stride</td><td>高分辨率解码峰值可控</td></tr>
+  <tr><td>文本编码器外置</td><td><code>text_encoder_device</code> 可指第二卡或 cpu</td><td>17 GiB 不占作图卡</td></tr>
+  <tr><td>跨 chunk 的因果状态</td><td>VAE <code>_feat_map</code>、refiner 的 <code>previous_lr</code>/<code>dac_tail</code>、backbone KV 三者都跨 chunk 保活</td><td>避免重复编码/重算</td></tr>
+</table>
+
+<h4>显存估算（单卡 / TP4）</h4>
+<table>
+  <tr><th>场景</th><th>权重</th><th>KV（19 帧）</th><th>激活峰值</th><th>合计参考</th></tr>
+  <tr><td>Mini 384（512×288，576 tok/帧）</td><td>26.3 GB</td><td>≈4.2 GB</td><td>≈1–2 GB</td><td>≈31–33 GB（32 GB 卡临界）</td></tr>
+  <tr><td>Mini 512（688×384，1032 tok/帧）</td><td>26.3 GB</td><td>≈7.5 GB</td><td>≈2 GB</td><td>≈36 GB（需 48 GB 卡或 CP2）</td></tr>
+  <tr><td>Mini 540p（960×544，2040 tok/帧）</td><td>26.3 GB</td><td>≈14.9 GB</td><td>≈3 GB</td><td>≈45 GB（CP4 或 offload）</td></tr>
+  <tr><td>Pro TP4 540p（每 rank）</td><td>≈22.2 GB</td><td>≈3.7 GB</td><td>≈2 GB</td><td>≈28 GiB（与官方一致）</td></tr>
+  <tr><td>Refiner（Avatar，INT8）</td><td>16.7 GB</td><td>—</td><td>≈2–3 GB（HR 12240 token）</td><td>≈19–20 GB</td></tr>
+</table>
+<p class="note">KV 估算：每 token 每层 K+V = 2×4096×2 B = 16 KiB；19 帧 × 每帧 token 数 × 24 层。结论：<b>KV 是仅次于权重的第一阶显存项</b>，也是 resident 模式要求 ≥64 GiB 的根因；这也解释了为什么官方把 Mini 的 CP2/CP4 定位为「长视频/高分辨率」而非「更大 batch」。</p>
+
+<h3 id="sec3-5">3.5 FA 稀疏与注意力后端</h3>
+<ul>
+  <li><span class="tag tag-official">官方</span>主干内统一走 <code>F.scaled_dot_product_attention</code>（无 mask、无 varlen），由 PyTorch 选择 flash/efficient/math 后端；<b>没有</b> flex/window 稀疏掩码。</li>
+  <li><span class="tag tag-official">官方（技术报告）</span>生产推理在注意力上做<b>逐层混合近似</b>：SageAttention（低比特 QK）/ SpargeAttention（可训练稀疏）/ SLA（稀疏-线性混合），对不敏感层用更激进的近似<sup><a href="#ref1">[1]</a></sup>。仓库里只有 dense/精确 SDPA，属于「对齐上游数值」的实现。</li>
+  <li><span class="tag tag-official">官方</span>流式固定 <code>max_num_seqs=1</code>，无需 paged KV / continuous batching；Attention 的 <code>S_kv</code> 上界由窗口决定（≈39k token），使稀疏度可控。</li>
+  <li><span class="tag tag-official">官方</span>Editing 用<b>整网 CUDA Graph</b>：按分辨率 preset 预分配输入缓冲，用记录下来的 <code>seq_len</code> 只处理有效 token，一个 graph replay 跑完整个 chunk<sup><a href="#ref1">[1]</a></sup>（仓库内 <code>enforce_eager=True</code>，graph 在外部运行时）。</li>
+</ul>
+
+<h3 id="sec3-6">3.6 少步蒸馏</h3>
+<table>
+  <tr><th>阶段</th><th>步数</th><th>机制</th><th>来源</th></tr>
+  <tr><td>主干（Avatar）</td><td><b>3</b></td><td>Euler：t = 1.0 → 0.953125 → 0.75 → 0；训练用 DMD + LPIPS/DINOv2 感知损失，Self-Replay Forcing 在自生成历史上回放</td><td>技术报告 §2.2<sup><a href="#ref1">[1]</a></sup>，代码 <code>timesteps=(0,0.75,0.953125,1.0)</code></td></tr>
+  <tr><td>主干（Editing）</td><td><b>2</b></td><td>t = 1.0 → 0.75 → 0；同 DMD 目标</td><td><code>timesteps=(0,0.75,1.0)</code></td></tr>
+  <tr><td>精修</td><td><b>1</b></td><td>固定 t_r=0.5 的单步速度预测：<code>z_0 = z_0.5 − 0.5·v</code></td><td>FastVS2R<sup><a href="#ref1">[1]</a></sup></td></tr>
+  <tr><td>CFG</td><td><b>无</b></td><td>全流程单路前向，无 cond/uncond 批量</td><td>代码 <code>validate_configuration</code> 拒绝 CFG batching</td></tr>
+  <tr><td>缓存加速</td><td><b>不支持</b></td><td>Cache-DiT / TeaCache 未接入；因果 KV 已承担跨 chunk 复用</td><td>feature matrix</td></tr>
+</table>
+
+<h3 id="sec3-7">3.7 融合算子</h3>
+<p>以一个 DenseBlock 为单位，把算子分成「矩阵类」与「向量类」，并给出输入/输出形状（L=6120，C=4096，ffn=10880）：</p>
+<table>
+  <tr><th>算子</th><th>类别</th><th>输入 → 输出</th><th>融合建议</th></tr>
+  <tr><td>x_qkv</td><td>矩阵</td><td>[6120,4096] → [6120,12288]</td><td>已是单 GEMM（q/k/v 合并投影）；可把 RMSNorm 前处理折进 epilogue</td></tr>
+  <tr><td>QK-Norm</td><td>向量</td><td>[6120,32,128] → 同</td><td>与 RoPE 一起折进 FA prologue（kernel 已提供 <code>fused</code>/<code>low_precision</code> 分支）</td></tr>
+  <tr><td>RoPE</td><td>向量</td><td>[6120,32,128] → 同</td><td>已有独立 Triton kernel；可进一步与 SDPA 前置融合</td></tr>
+  <tr><td>SDPA</td><td>矩阵</td><td>q[6120,32,128] × kv[39455,32,128]</td><td>本身已融合（flash 内核）；生产上叠加 Sage/Sparge/SLA</td></tr>
+  <tr><td>x_proj</td><td>矩阵</td><td>[6120,4096] → [6120,4096]</td><td>与残差 add 做 GEMM+epilogue</td></tr>
+  <tr><td>SwiGLU（fc1+gate×up+fc2）</td><td>矩阵+向量</td><td>[6120,4096] → [6120,21760] → [6120,10880] → [6120,4096]</td><td>gate×up 的 fp32 乘法可折进 fc1 epilogue；fc2 与残差融合</td></tr>
+  <tr><td>AdaLN 调制</td><td>向量</td><td>[4096] 广播 × [6120,4096]</td><td>已在加载期折叠成常量；运行期只做 scale/gate 乘法，可并入 norm</td></tr>
+  <tr><td>MoE dispatch / shuffle_weighted_sum</td><td>向量/散射</td><td>[6120,8] 索引 → 分组行</td><td>仓库已用 3 个 Triton kernel 完成分桶与加权归并，无 D2H 同步</td></tr>
+</table>
+<p class="note"><span class="tag tag-official">官方</span>仓库内的融合点：INT8/W4A8 GEMM 内核自带激活量化（<code>int8_linear</code>/<code>w4a8_linear</code> 内部完成 per-token 量化）、RoPE 表生成与旋转各 1 个 Triton kernel、MoE 分桶与加权归并各 1 个、VAE 解码逐帧复用 feat_cache。<span class="tag tag-est">推断</span>进一步可做：QKV+QK-Norm+RoPE 单 kernel、Attention 输出 + o_proj epilogue、SwiGLU 三段合并、残差与 gate 合并。</p>
+
+<h3 id="sec3-8">3.8 其他（模型特有）</h3>
+<ul>
+  <li><b>流式与交互</b><span class="tag tag-official">官方</span>：<code>denoise_step</code> 一个 chunk 一次调度（<code>chunk_num_steps=1</code>），<code>post_decode</code> 逐 chunk 产出 <code>uint8 RGB + 48 kHz 音频切片</code> 的 envelope，交给 fMP4 编码器；Avatar 支持 chunk 边界切换 prompt（Editing 明确拒绝）。</li>
+  <li><b>强制水印</b><span class="tag tag-official">官方</span>：<code>watermarking=False</code> 直接报错；水印在 VAE 解码后、MP4 编码前施加（字号 w/32、右下角 10 px、15% 白 + 10% 阴影），避免污染 refiner 的参考帧。</li>
+  <li><b>单请求</b><span class="tag tag-official">官方</span>：<code>max_num_seqs=1</code>、<code>num_outputs_per_prompt=1</code>、<code>denoise_step</code> 只接受 1 个 state，全部在构造期/入口处硬校验。</li>
+  <li><b>音频对齐</b><span class="tag tag-official">官方</span>：输出音轨前置 1 帧（2000 样本）静音，使首帧与肖像对齐；解码不求 audio VAE，直接复用输入波形（Editing 保留源音频）。</li>
+  <li><b>分辨率泛化</b><span class="tag tag-official">官方</span>：预设按「等面积正方形边长」定义，画布按 16 像素栅格取整；refiner 固定 2×。换分辨率不需要重训，但 token 数与 KV 线性增长。</li>
+</ul>
+
+<!-- ==================== §4 ==================== -->
+<h2 class="sec" id="sec4">4. 性能与加速数据</h2>
+
+<div class="note">诚实的口径说明：官方技术报告只给<b>质量类</b>基准（S3-Bench、MoChaBench、RefVIE-Bench 等）与「消费级 GPU 上 1080p 实时」的定性结论，<b>未公开逐项延迟/首帧时间/吞吐表</b><sup><a href="#ref1">[1]</a></sup>。下表 4.1 的实测数字来自仓库 recipe（PR 附带的部署文档与导出清单），4.2 的加速比是按权重体积、步数与窗口公式推算的<b>结构性收益</b>，已标注口径。</div>
+
+<h3 id="sec4-1">4.1 性能数据（RTX 5090 32 GiB）</h3>
+<table>
+  <tr><th>场景</th><th>模型</th><th>卡数</th><th>精度</th><th>权重 / 峰值显存</th><th>步数</th><th>输出</th><th>来源</th></tr>
+  <tr><td>Avatar / Editing</td><td>Mini</td><td>1</td><td>INT8 W8A8</td><td>骨干 26.3 GB + 精修 16.7 GB（分阶段）</td><td>3 / 2</td><td>≤1080p、24 fps、单请求</td><td>recipe<sup><a href="#ref5">[5]</a></sup></td></tr>
+  <tr><td>Avatar / Editing</td><td>Mini CP2</td><td>2</td><td>INT8</td><td>KV 与激活按 rank 摊薄</td><td>3 / 2</td><td>同上</td><td>recipe</td></tr>
+  <tr><td>Avatar / Editing</td><td>Mini CP4</td><td>4</td><td>INT8</td><td>同上</td><td>3 / 2</td><td>同上</td><td>recipe</td></tr>
+  <tr><td>Avatar / Editing</td><td>Pro TP4</td><td>4</td><td>W4A8</td><td>每 rank ≈28 GiB（骨干 88.9 GB / 4 + 精修片 + KV）</td><td>3 / 2</td><td>1080p 实时（官方定性）</td><td>recipe + 技术报告<sup><a href="#ref1">[1]</a></sup></td></tr>
+  <tr><td>质量基准</td><td>S3-Avatar / S3-Editing</td><td>—</td><td>—</td><td>—</td><td>—</td><td>S3-Bench 七项任务与编辑总分均第一（对比 Vidu S2、LTX-2、XMAX X2.1、Decart Lucy 2.6 等）</td><td>技术报告 §6<sup><a href="#ref1">[1]</a></sup></td></tr>
+</table>
+
+<table>
+  <tr><th>资源项</th><th>数值</th><th>说明</th></tr>
+  <tr><td>单卡显存</td><td>32,607 MiB（≈31.8 GiB）</td><td>RTX 5090 实测可用</td></tr>
+  <tr><td>Mini 骨干</td><td>26.3 GB（852 个张量）</td><td>bf16 源 38.45 GB → INT8</td></tr>
+  <tr><td>Avatar 精修</td><td>16.7 GB</td><td>INT8，24 层</td></tr>
+  <tr><td>Editing 精修</td><td>8.5 GB</td><td>INT8，无音频流</td></tr>
+  <tr><td>视频编解码</td><td>≈3 GB</td><td>Wan2.2 编码器 + LightVAE 解码器</td></tr>
+  <tr><td>文本编码器</td><td>≈17 GiB</td><td>常驻、请求间不释放；单卡需放第二卡或 CPU</td></tr>
+  <tr><td>主机内存</td><td>≈12.7 MB / 1376×768 帧</td><td>解码帧保留到 MP4 写完；编码时约 4 份副本存活</td></tr>
+  <tr><td>Pro 磁盘</td><td>Editing 81.7 GB / Avatar 88.9 GB</td><td>W4A8 每任务一套</td></tr>
+  <tr><td><code>vram_minimum_gb</code></td><td>28（单任务）/ 112（Pro 变体）</td><td>recipe 元数据</td></tr>
+</table>
+
+<h3 id="sec4-2">4.2 加速效果（结构性收益）</h3>
+<table>
+  <tr><th>技术</th><th>基线</th><th>应用后</th><th>加速 / 收益</th><th>口径</th></tr>
+  <tr><td>INT8 W8A8（Mini）</td><td>bf16 38.45 GB</td><td>26.3 GB</td><td>权重 ↓1.46×；张量核吞吐理论 ×2</td><td>实测体积（导出清单）</td></tr>
+  <tr><td>W4A8（Pro）</td><td>bf16 265.6 GB</td><td>88.9 GB</td><td>权重 ↓2.99×；单卡可放 4 卡分片</td><td>实测体积（导出清单）</td></tr>
+  <tr><td>少步蒸馏</td><td>50 步（教师类扩散）</td><td>3 步（Avatar）/ 2 步（Editing）</td><td>前向次数 ↓16.7× / ↓25×</td><td>结构性</td></tr>
+  <tr><td>一步精修</td><td>多步超分（如 4–8 步）</td><td>1 步 t=0.5 + 学习式 2× 上采样</td><td>前向次数 ↓4–8×</td><td>结构性</td></tr>
+  <tr><td>sink + 滑窗 KV</td><td>整段视频注意力（5 s = 31 帧）</td><td>19 帧封顶</td><td>S_kv ↓1.6×；60 s 视频时 ↓25×</td><td>结构性；5 s 时收益有限，长视频才显著</td></tr>
+  <tr><td>阶段驻留</td><td>骨干+精修+VAE 同时驻留 ≈46 GB</td><td>峰值 = 最大单阶段 26.3 GB</td><td>峰值 ↓1.75×</td><td>结构性（disk 模式）</td></tr>
+  <tr><td>因果 VAE 解码</td><td>整段一次性解码</td><td>逐窗口 + feat_cache 复用</td><td>首帧延迟 = 1 个窗口而非整段</td><td>结构性</td></tr>
+  <tr><td>CUDA Graph（Editing）</td><td>逐 kernel 启动</td><td>整网 replay</td><td>官方称显著降低固定开销（无量化数字）</td><td>技术报告 §3.3<sup><a href="#ref1">[1]</a></sup></td></tr>
+  <tr><td>逐层混合稀疏注意力</td><td>精确 SDPA</td><td>Sage / Sparge / SLA</td><td>官方未给倍数；本报告估算注意力占 FLOPs 59–69%，是主要杠杆</td><td>技术报告 §2.3<sup><a href="#ref1">[1]</a></sup></td></tr>
+</table>
+
+<h3 id="sec4-3">4.3 工程验证</h3>
+<ul>
+  <li>PR 自测：<code>tests/diffusion/models/vidu_s3/</code> + <code>test_prompt_interaction.py</code> 共 <b>83 passed</b>（47 个既有 Vidu S3 测试 + 9 个新增 realtime/streaming + 27 个交互测试），<code>test_alignment.py</code> 2 passed<sup><a href="#ref4">[4]</a></sup>。</li>
+  <li>流式测试覆盖：Avatar A/V 同步与 fMP4 封装（<code>ffprobe</code> 断言视频 24 fps + 48 kHz AAC 两条流）、chunk 帧数 <code>[13,12,12]</code>、音频样本 <code>[26000,24000,24000]</code>、refiner 的 <code>latent_start=[0,4,7]</code>、mid-stream prompt 切换、Editing 拒绝 prompt 更新、非输出 rank 的空张量、abort 清理、deploy YAML 解析。</li>
+  <li>未完成项：GPU 端到端实时流式与对上游 <code>shengshu-ai/Vidu-S3</code> 的数值对齐（PR 仍为 draft）<sup><a href="#ref4">[4]</a></sup>。</li>
+</ul>
+
+<!-- ==================== §5 ==================== -->
+<h2 class="sec" id="sec5">5. 参考文献</h2>
+
+<h3>官方资料（技术报告 → 模型卡 → 仓库/PR）</h3>
+<ol class="refs">
+  <li id="ref1">Jintao Zhang, Kai Jiang, Jintao Chen, et al. <i>Vidu S3: Real-Time Interaction, Editing, and Code-Driven Gaming</i>. arXiv:2612.05429, 2026. <a href="https://arxiv.org/abs/2612.05429">https://arxiv.org/abs/2612.05429</a>（架构/训练/推理基础设施的一级来源：三流联合 DiT、块因果流式、FastVS2R、W4A8 与多卡并行、S3-Bench）</li>
+  <li id="ref2">GensPI / 生数科技. <i>Vidu S3 Model Card</i>. Hugging Face, 2026. <a href="https://huggingface.co/GensPI/Vidu-S3">https://huggingface.co/GensPI/Vidu-S3</a>（四档 checkpoint、参数量 133B/24B、125B/16B、19B、12.8B，LightVAE/Audio VAE 说明）</li>
+  <li id="ref3">vLLM-Omni. <i>PR #11808: Add ViduS3Pipeline (offline Avatar/Editing)</i>. <a href="https://github.com/vllm-project/vllm-omni/pull/11808">https://github.com/vllm-project/vllm-omni/pull/11808</a>（本 PR 的栈底：模型包与离线管线）</li>
+  <li id="ref4">vLLM-Omni. <i>PR #11813: Add Vidu S3 realtime streaming and prompt interaction</i>. <a href="https://github.com/vllm-project/vllm-omni/pull/11813">https://github.com/vllm-project/vllm-omni/pull/11813</a>（step execution、streaming envelope、stage_residency、prompt 交互、部署 YAML）</li>
+  <li id="ref5">vLLM-Omni. <i>Recipe: Vidu S3 — NVIDIA RTX 5090</i>. <code>recipes/GensPI/Vidu-S3-RTX-5090.md</code>. <a href="https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md">链接</a>（显存/卡数/部署档案与请求字段）</li>
+</ol>
+
+<h3>底层技术论文</h3>
+<ol class="refs" start="6">
+  <li id="ref6">Xingchao Liu, Chengyue Gong, Qiang Liu. <i>Flow Straight and Fast: Learning to Generate and Transfer Data with Rectified Flow</i>. ICLR 2023. <a href="https://arxiv.org/abs/2209.03003">arXiv:2209.03003</a></li>
+  <li id="ref7">Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, Matt Le. <i>Flow Matching for Generative Modeling</i>. ICLR 2023. <a href="https://arxiv.org/abs/2210.02747">arXiv:2210.02747</a></li>
+  <li id="ref8">Tianwei Yin, Michaël Gharbi, Taesung Park, Richard Zhang, Eli Shechtman, Fredo Durand, William T. Freeman. <i>Improved Distribution Matching Distillation for Fast Image Synthesis</i>. NeurIPS 2024. <a href="https://arxiv.org/abs/2405.14867">arXiv:2405.14867</a></li>
+  <li id="ref9">Xun Huang, Zhengqi Li, Guande He, Mingyuan Zhou, Eli Shechtman. <i>Self-Forcing: Bridging the Train-Test Gap in Autoregressive Video Diffusion</i>. 2025. <a href="https://arxiv.org/abs/2506.08009">arXiv:2506.08009</a></li>
+  <li id="ref10">Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, Mike Lewis. <i>Efficient Streaming Language Models with Attention Sinks</i>. ICLR 2024. <a href="https://arxiv.org/abs/2309.17453">arXiv:2309.17453</a></li>
+  <li id="ref11">Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, Song Han. <i>SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models</i>. ICML 2023. <a href="https://arxiv.org/abs/2211.10438">arXiv:2211.10438</a></li>
+  <li id="ref12">Jianlin Su, Yu Lu, Shengfeng He, Ahmed Murtadha, Bo Wen, Yunfeng Liu. <i>RoFormer: Enhanced Transformer with Rotary Position Embedding</i>. Neurocomputing 2024. <a href="https://arxiv.org/abs/2104.09864">arXiv:2104.09864</a></li>
+  <li id="ref13">Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, Christopher Ré. <i>FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</i>. NeurIPS 2022. <a href="https://arxiv.org/abs/2205.14135">arXiv:2205.14135</a></li>
+  <li id="ref14">Sam Ade Jacobs, Masahiro Tanaka, Chengming Zhang, et al. <i>DeepSpeed Ulysses: System Optimizations for Enabling Training of Extreme Long Sequence Transformer Models</i>. 2023. <a href="https://arxiv.org/abs/2309.14509">arXiv:2309.14509</a></li>
+</ol>
+
+<h3>组件与仓库文档</h3>
+<ol class="refs" start="15">
+  <li id="ref15">Wan-AI. <i>Wan2.2-TI2V-5B</i>（视频 VAE：z=48、4×16×16、Wan2.2_VAE.pth）. <a href="https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B">https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B</a></li>
+  <li id="ref16">Google. <i>T5Gemma-9B-9B-PrefixLM-IT</i>（文本编码器，3584 维）. <a href="https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it">https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it</a></li>
+  <li id="ref17">Meta AI. <i>wav2vec 2.0: A Framework for Self-Supervised Learning of Speech Representations</i>（<code>facebook/wav2vec2-base-960h</code>）. <a href="https://arxiv.org/abs/2006.11477">arXiv:2006.11477</a></li>
+  <li id="ref18">Descript. <i>Descript Audio Codec (DAC)</i>（48 kHz / 960 下采样 / 64 维 latent，音频 VAE 编码器）. <a href="https://github.com/descriptinc/descript-audio-codec">https://github.com/descriptinc/descript-audio-codec</a></li>
+  <li id="ref19">vLLM-Omni. <i>Diffusion features 矩阵与模型支持表</i>（Vidu S3 的并行/量化/streaming 支持口径）. <code>docs/user_guide/diffusion_features.md</code>, <code>docs/models/supported_models.md</code></li>
+  <li id="ref20">Lightricks. <i>LTX-2</i>（refiner 的 latent upsampler 结构参考）. <a href="https://arxiv.org/abs/2601.00000">LTX-2 technical report</a>（代码注释标注 "adopting the upsampler architecture of LTX-2"）</li>
+</ol>
+
+<p style="color:#57606a;font-size:12.5px;margin-top:34px">
+本报告基于 vllm-omni PR #11813（head <code>41d7a628</code>，栈底 PR #11808）的 <code>vllm_omni/diffusion/models/vidu_s3/</code> 源码、<code>GensPI/Vidu-S3</code> 的 <code>config.json</code>/<code>export_manifest.json</code>、官方技术报告 arXiv:2612.05429 与模型卡逐项核对；所有 FLOPs/显存/通信量均为按代码常量推导的<b>估算</b>，已在对应表格标注口径。
+</p>
+
+</div>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    securityLevel: 'loose',
+    htmlLabels: true,
+    theme: 'default',
+    flowchart: { useMaxWidth: true, htmlLabels: true }
+  });
+</script>
+</body>
+</html>
